@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubesopt-scheduler
+  namespace: kubesopt
+  labels:
+    app: kubesopt-scheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubesopt-scheduler
+  template:
+    metadata:
+      labels:
+        app: kubesopt-scheduler
+    spec:
+      serviceAccountName: kubesopt-scheduler
+      containers:
+        - name: scheduler
+          image: kubesopt-scheduler:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python", "scheduler.py"]
+          args: ["--log-level", "INFO"]
+          env:
+            - name: KUBESOPT_PROMETHEUS_URL
+              value: http://prometheus:9090/api/v1/query
+            - name: KUBESOPT_ML_SERVICE_URL
+              value: http://kubesopt-ml:8000/predict
+            - name: KUBESOPT_LOG_FILE
+              value: /var/log/kubesopt/scheduling_logs.jsonl
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: decisions
+              mountPath: /var/log/kubesopt
+      volumes:
+        - name: decisions
+          hostPath:
+            path: /var/log/kubesopt
+            type: DirectoryOrCreate
