@@ -1,75 +1,71 @@
+"""Train the XGBoost 5-minute CPU predictor and write model metadata."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+
 import joblib
 import numpy as np
-import pandas as pd
 from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
 from xgboost import XGBRegressor
 
-np.random.seed(42)
-N_SAMPLES = 6000
+from config import settings
+from scoring import FEATURE_NAMES
+from telemetry import DEFAULT_SAMPLES, DEFAULT_SEED, generate_dataset
 
-print("Generating cluster workload telemetry dataset...")
+MODEL_VERSION = "xgboost-v1"
 
-# Simulate realistic node states:
-# 1. Base load (steady background services)
-# 2. Trend/Momentum (whether traffic is ramping up or cooling down)
-cpu_5m_avg = np.random.uniform(5.0, 75.0, N_SAMPLES)
-trend = np.random.normal(0.0, 4.5, N_SAMPLES)  # Positive = spiking, Negative = cooling
 
-cpu_1m_ago = np.clip(cpu_5m_avg + trend * 0.6 + np.random.normal(0, 1.5, N_SAMPLES), 1.0, 98.0)
-cpu_now = np.clip(cpu_1m_ago + trend * 0.8 + np.random.normal(0, 1.5, N_SAMPLES), 1.0, 99.0)
+def main() -> None:
+    print("Generating cluster workload telemetry dataset...")
+    frame = generate_dataset(DEFAULT_SAMPLES, DEFAULT_SEED)
+    csv_path = settings.root / "cluster_telemetry.csv"
+    frame.to_csv(csv_path, index=False)
+    print(f"Dataset written to {csv_path} ({len(frame)} rows)")
 
-# Engineered feature: rate of change (slope)
-cpu_slope = cpu_now - cpu_1m_ago
+    x = frame[FEATURE_NAMES]
+    y = frame["future_cpu_5m"]
+    x_train, x_test, y_train, y_test = train_test_split(
+        x, y, test_size=0.2, random_state=42
+    )
 
-ram_avail_mb = np.clip(8192 - (cpu_now * 55) + np.random.normal(0, 400, N_SAMPLES), 256, 8000)
-pod_count = np.clip(np.round((cpu_now / 6.0) + np.random.randint(1, 5, N_SAMPLES)), 1, 30)
+    print("Training XGBoost Regressor...")
+    model = XGBRegressor(
+        n_estimators=150,
+        max_depth=5,
+        learning_rate=0.08,
+        subsample=0.85,
+        random_state=42,
+    )
+    model.fit(x_train, y_train)
 
-# Target variable: Future CPU utilization 5 minutes ahead (t + 5m)
-# Influenced by current CPU, momentum (slope), pod density, and non-linear congestion above 70%
-congestion_penalty = np.where(cpu_now > 65.0, (cpu_now - 65.0) * 0.35, 0.0)
-future_cpu_5m = np.clip(
-    cpu_now + (cpu_slope * 1.4) + (pod_count * 0.25) + congestion_penalty + np.random.normal(0, 2.2, N_SAMPLES),
-    1.0,
-    100.0,
-)
+    predictions = model.predict(x_test)
+    rmse = float(np.sqrt(mean_squared_error(y_test, predictions)))
+    r2 = float(r2_score(y_test, predictions))
 
-df = pd.DataFrame({
-    "cpu_now": cpu_now,
-    "cpu_1m_ago": cpu_1m_ago,
-    "cpu_5m_avg": cpu_5m_avg,
-    "cpu_slope": cpu_slope,
-    "ram_avail_mb": ram_avail_mb,
-    "pod_count": pod_count,
-    "future_cpu_5m": future_cpu_5m,
-})
+    print("\n--- Model Evaluation Results ---")
+    print(f"RMSE (prediction error): {rmse:.2f}% CPU")
+    print(f"R2 score (accuracy):     {r2:.4f}")
 
-# Save dataset for inspection / reproducibility
-df.to_csv("D:/kubesopt/cluster_telemetry.csv", index=False)
+    joblib.dump(model, settings.model_path)
+    meta = {
+        "model_version": MODEL_VERSION,
+        "trained_at": datetime.now(UTC).isoformat(),
+        "dataset": "synthetic",
+        "rows": int(len(frame)),
+        "seed": DEFAULT_SEED,
+        "features": FEATURE_NAMES,
+        "target": "future_cpu_5m",
+        "rmse_cpu_percent": round(rmse, 4),
+        "r2": round(r2, 6),
+    }
+    settings.model_meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-features = ["cpu_now", "cpu_1m_ago", "cpu_5m_avg", "cpu_slope", "ram_avail_mb", "pod_count"]
-X = df[features]
-y = df["future_cpu_5m"]
+    print(f"Saved model to {settings.model_path}")
+    print(f"Saved metadata to {settings.model_meta_path}")
 
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 
-print("Training XGBoost Regressor...")
-model = XGBRegressor(
-    n_estimators=150,
-    max_depth=5,
-    learning_rate=0.08,
-    subsample=0.85,
-    random_state=42,
-)
-model.fit(X_train, y_train)
-
-preds = model.predict(X_test)
-rmse = np.sqrt(mean_squared_error(y_test, preds))
-r2 = r2_score(y_test, preds)
-
-print(f"\n--- Model Evaluation Results ---")
-print(f"RMSE (Prediction Error): {rmse:.2f}% CPU")
-print(f"R2 Score (Accuracy):     {r2:.4f}")
-
-joblib.dump(model, "D:/kubesopt/kubesopt_model.joblib")
-print("Saved trained model to D:/kubesopt/kubesopt_model.joblib")
+if __name__ == "__main__":
+    main()
