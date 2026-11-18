@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY deploy/requirements-scheduler.txt requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY config.py scoring.py placement.py scheduler.py ./
+
+CMD ["python", "scheduler.py"]
