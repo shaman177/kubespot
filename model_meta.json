@@ -1,0 +1,18 @@
+{
+  "model_version": "xgboost-v1",
+  "trained_at": "2026-11-18T05:26:57.634181+00:00",
+  "dataset": "synthetic",
+  "rows": 6000,
+  "seed": 42,
+  "features": [
+    "cpu_now",
+    "cpu_1m_ago",
+    "cpu_5m_avg",
+    "cpu_slope",
+    "ram_avail_mb",
+    "pod_count"
+  ],
+  "target": "future_cpu_5m",
+  "rmse_cpu_percent": 2.3312,
+  "r2": 0.990768
+}
