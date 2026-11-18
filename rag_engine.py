@@ -1,127 +1,352 @@
+"""RAG observability assistant over KubeSopt docs and scheduling decisions."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
 import json
 import os
+import re
+from collections.abc import Iterable
+from typing import Any
+
 import requests
-import chromadb
-from chromadb.utils import embedding_functions
 
-CHROMA_DIR = "D:/kubesopt/chroma_db"
-LOG_FILE = "D:/kubesopt/scheduling_logs.jsonl"
-OLLAMA_MODEL = "qwen3:8b"  # Update if 'ollama list' shows e.g. qwen2.5:7b or qwen:8b
+from config import settings
 
-ef = embedding_functions.DefaultEmbeddingFunction()
-client = chromadb.PersistentClient(path=CHROMA_DIR)
+AUTO_BACKEND = "Auto (Gemini -> Local Qwen)"
+CLOUD_BACKEND = "Cloud (Gemini 2.5 Flash)"
+LOCAL_BACKEND = "Local Edge (Ollama Qwen)"
+BACKENDS = (AUTO_BACKEND, CLOUD_BACKEND, LOCAL_BACKEND)
+
+EMBEDDING = None
+COLLECTION = None
+
+FALLBACK_DOCS = [
+    "KubeSopt is a custom Python Kubernetes scheduler that predicts 5-minute CPU load with XGBoost and binds Pending pods to the best-scoring worker node.",
+    "A Kubernetes pod stays Pending when no node satisfies its resource requests, taints, nodeSelector or affinity, or when its custom scheduler is not running.",
+    "OOMKilled (exit code 137) means a container exceeded its memory limit. CrashLoopBackOff means a container exits repeatedly and Kubernetes backs off restarts.",
+    "KubeSopt suitability score = (100 - predicted_cpu_5m) + (ram_avail_mb / 120) - (pod_count * 0.5). Higher is better.",
+]
 
 
-def build_or_refresh_index():
-    """Index Kubernetes troubleshooting docs + live KubeSopt ML scheduling logs into ChromaDB."""
-    try:
-        client.delete_collection("kubesopt_knowledge")
-    except Exception:
-        pass
+def _hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
-    collection = client.create_collection(
-        name="kubesopt_knowledge",
-        embedding_function=ef,
+
+def _collection():
+    global EMBEDDING, COLLECTION
+    if COLLECTION is not None:
+        return COLLECTION
+    import chromadb
+    from chromadb.utils import embedding_functions
+
+    settings.chroma_dir.mkdir(parents=True, exist_ok=True)
+    if EMBEDDING is None:
+        EMBEDDING = embedding_functions.DefaultEmbeddingFunction()
+    client = chromadb.PersistentClient(path=str(settings.chroma_dir))
+    COLLECTION = client.get_or_create_collection(
+        name=settings.rag_collection,
+        embedding_function=EMBEDDING,
         metadata={"hnsw:space": "cosine"},
     )
+    return COLLECTION
 
-    documents = [
-        "KubeSopt Architecture: KubeSopt is a custom Kubernetes scheduler written in Python. It watches for Pending pods with spec.schedulerName='kubesopt-scheduler', scrapes live CPU and RAM telemetry from Prometheus, predicts 5-minute future CPU load using an XGBoost regressor (R2=0.9915, RMSE=2.28%), and binds pods to the highest-scoring worker node.",
-        "Kubernetes Pending State Troubleshooting: A pod stays in Pending state if no worker node satisfies its CPU/memory resource requests, if nodes have un-tolerated taints (such as control-plane NoSchedule), or if the custom scheduler specified in spec.schedulerName is not running.",
-        "Kubernetes OOMKilled (Exit Code 137): Occurs when a container exceeds its memory limit defined in spec.containers[].resources.limits.memory. Fix by increasing memory limits or optimizing application heap usage.",
-        "Kubernetes CrashLoopBackOff: Indicates a container starts, crashes repeatedly, and Kubernetes applies an exponential back-off delay. Check logs using 'kubectl logs <pod-name> --previous' and verify environment variables or liveness probes.",
-        "KubeSopt ML Scoring Formula: Suitability Score = (100 - predicted_cpu_5m) + (ram_avail_mb / 120) - (pod_count * 0.5). Higher scores indicate healthier nodes with lower predicted future CPU contention and higher available RAM.",
-    ]
-    metadatas = [{"source": "k8s_docs"} for _ in documents]
-    ids = [f"doc_{i}" for i in range(len(documents))]
 
-    if os.path.exists(LOG_FILE):
-        with open(LOG_FILE, "r", encoding="utf-8") as f:
-            for idx, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
+def load_knowledge_docs() -> list[tuple[str, str, dict]]:
+    docs: list[tuple[str, str, dict]] = []
+    if settings.knowledge_dir.exists():
+        for path in sorted(settings.knowledge_dir.glob("*.md")):
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                docs.append(
+                    (
+                        f"doc_{path.stem}",
+                        text,
+                        {"source": path.name, "kind": "knowledge"},
+                    )
+                )
+    if not docs:
+        docs = [
+            (f"doc_fallback_{i}", text, {"source": "fallback", "kind": "knowledge"})
+            for i, text in enumerate(FALLBACK_DOCS)
+        ]
+    return docs
+
+
+def iter_log_entries() -> Iterable[dict]:
+    path = settings.log_file
+    if not path.exists():
+        return
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
                 entry = json.loads(line)
-                candidate_details = "; ".join(
-                    f"{c['node_name']} (CPU now: {c['cpu_now']}%, slope: {c['cpu_slope']}%, "
-                    f"predicted 5m CPU: {c['predicted_cpu_5m']}%, free RAM: {c['ram_avail_mb']} MB, "
-                    f"active pods: {c['pod_count']}, ML score: {c['suitability_score']})"
-                    for c in entry.get("candidates", [])
-                )
-                summary = (
-                    f"Scheduling Decision at {entry['timestamp']}: Pod '{entry['pod']}' was scheduled onto "
-                    f"node '{entry['selected_node']}' with winning ML suitability score {entry['winning_score']}. "
-                    f"Candidate node metrics evaluated: {candidate_details}."
-                )
-                documents.append(summary)
-                metadatas.append({"source": "scheduling_log", "pod": entry["pod"]})
-                ids.append(f"log_{idx}")
-
-    collection.add(documents=documents, metadatas=metadatas, ids=ids)
-    return len(documents)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict):
+                yield entry
 
 
-def ask_kubesopt_rag(question: str, backend: str = "Auto (Gemini -> Local Qwen)", n_results: int = 3):
-    """Retrieve relevant telemetry logs/docs with cosine distance guardrail + Hybrid LLM synthesis."""
-    build_or_refresh_index()
-    collection = client.get_collection(name="kubesopt_knowledge", embedding_function=ef)
+def summarize_log(entry: dict) -> str:
+    status = entry.get("status", "scheduled")
+    pod = entry.get("pod", "unknown pod")
+    timestamp = entry.get("timestamp", "unknown time")
+
+    if status in ("scheduled", "dry_run"):
+        details = "; ".join(
+            f"{c.get('node_name')} (CPU now: {c.get('cpu_now')}%, "
+            f"slope: {c.get('cpu_slope')}%, predicted 5m CPU: "
+            f"{c.get('predicted_cpu_5m')}%, free RAM: {c.get('ram_avail_mb')} MB, "
+            f"active pods: {c.get('pod_count')}, ML score: "
+            f"{c.get('suitability_score')})"
+            for c in entry.get("candidates", [])
+        )
+        tie = entry.get("tie_break", {}).get("rule")
+        return (
+            f"Scheduling decision at {timestamp}: pod {pod} was placed on node "
+            f"{entry.get('selected_node')} with winning score "
+            f"{entry.get('winning_score')}. Tie-break rule: {tie}. "
+            f"Candidate node metrics: {details}."
+        )
+
+    reasons = "; ".join(
+        f"{f.get('node_name')}: {f.get('reason')}"
+        for f in entry.get("filtered_out", [])
+    )
+    return (
+        f"Unschedulable event at {timestamp}: pod {pod} could not be placed by "
+        f"KubeSopt. Rejected nodes: {reasons}."
+    )
+
+
+def log_metadata(entry: dict) -> dict:
+    return {
+        "source": "scheduling_log",
+        "kind": "decision",
+        "pod": str(entry.get("pod", "")),
+        "status": str(entry.get("status", "scheduled")),
+        "selected_node": str(entry.get("selected_node") or ""),
+        "timestamp": str(entry.get("timestamp", "")),
+    }
+
+
+def build_documents() -> list[tuple[str, str, dict]]:
+    docs = load_knowledge_docs()
+    for entry in iter_log_entries():
+        text = summarize_log(entry)
+        docs.append((f"log_{_hash(text)}", text, log_metadata(entry)))
+    return docs
+
+
+def _read_state() -> dict[str, str]:
+    try:
+        return json.loads(settings.index_state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_state(state: dict[str, str]) -> None:
+    settings.index_state_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.index_state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def refresh_index(force: bool = False) -> dict:
+    """Incrementally upsert changed documents and delete stale ones."""
+    collection = _collection()
+    docs = build_documents()
+    hashes = {doc_id: _hash(text) for doc_id, text, _ in docs}
+    state = _read_state()
+
+    changed = [
+        (doc_id, text, meta)
+        for doc_id, text, meta in docs
+        if force or state.get(doc_id) != hashes[doc_id]
+    ]
+    if changed:
+        collection.upsert(
+            ids=[item[0] for item in changed],
+            documents=[item[1] for item in changed],
+            metadatas=[item[2] for item in changed],
+        )
+
+    try:
+        existing = set(collection.get()["ids"])
+    except Exception:  # noqa: BLE001 - empty/new collection
+        existing = set()
+    stale = existing - set(hashes)
+    if stale:
+        collection.delete(ids=sorted(stale))
+
+    _write_state(hashes)
+    return {
+        "documents": len(docs),
+        "upserted": len(changed),
+        "deleted": len(stale),
+    }
+
+
+def is_relevant(distance: float | None, threshold: float | None = None) -> bool:
+    if distance is None:
+        return False
+    return float(distance) <= (settings.rag_max_distance if threshold is None else threshold)
+
+
+def build_prompt(question: str, context: str) -> str:
+    return (
+        "You are KubeSopt AI, an expert Kubernetes and ML scheduling observability "
+        "assistant. Answer clearly and concisely using ONLY the retrieved context. "
+        "Cite exact numbers (CPU %, predicted 5m CPU %, RAM MB, ML scores) when they "
+        "appear. If the context is insufficient, say so instead of inventing facts.\n\n"
+        f"Retrieved context:\n{context}\n\n"
+        f"User question: {question}"
+    )
+
+
+def ask_gemini(prompt: str) -> str | None:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return None
+    try:
+        from google import genai
+    except ImportError:
+        return None
+
+    kwargs: dict[str, Any] = {"api_key": api_key}
+    try:
+        from google.genai import types
+
+        kwargs["http_options"] = types.HttpOptions(timeout=60_000)
+    except Exception:  # noqa: BLE001 - older SDKs do not expose HttpOptions
+        pass
+
+    try:
+        client = genai.Client(**kwargs)
+        response = client.models.generate_content(
+            model=settings.gemini_model, contents=prompt
+        )
+        return (response.text or "").strip() or None
+    except Exception as exc:  # noqa: BLE001 - caller falls back to Ollama
+        print(f"[WARN] Gemini failed ({exc}), falling back to local Ollama...")
+        return None
+
+
+def _strip_thinking(text: str) -> str:
+    return re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", text, flags=re.S).strip()
+
+
+def ask_ollama(prompt: str) -> str | None:
+    base = settings.ollama_url.rstrip("/")
+    try:
+        tags = requests.get(base + "/api/tags", timeout=3).json()
+        names = {model.get("name", "") for model in tags.get("models", [])}
+        if settings.ollama_model not in names and not any(
+            name.startswith(settings.ollama_model.split(":")[0]) for name in names
+        ):
+            print(f"[WARN] Ollama model {settings.ollama_model} is not pulled.")
+            return None
+    except Exception as exc:  # noqa: BLE001 - treat as unavailable
+        print(f"[WARN] Ollama is not reachable: {exc}")
+        return None
+
+    url = base + "/api/generate"
+    payload: dict[str, Any] = {
+        "model": settings.ollama_model,
+        "prompt": prompt,
+        "stream": False,
+    }
+    if settings.ollama_model.split(":")[0].startswith("qwen3"):
+        payload["think"] = False
+    try:
+        response = requests.post(url, json=payload, timeout=120)
+        response.raise_for_status()
+        answer = _strip_thinking(response.json().get("response", ""))
+        return answer or None
+    except Exception as exc:  # noqa: BLE001 - caller shows retrieval-only result
+        print(f"[WARN] Ollama failed: {exc}")
+        return None
+
+
+def ask_kubesopt_rag(
+    question: str,
+    backend: str = AUTO_BACKEND,
+    n_results: int = 3,
+) -> tuple[str, list[str], str]:
+    """Return ``(answer, retrieved_documents, engine_used)``."""
+    refresh_index()
+    collection = _collection()
     results = collection.query(
         query_texts=[question],
-        n_results=n_results,
+        n_results=max(1, n_results),
         include=["documents", "distances"],
     )
 
-    docs = results["documents"][0] if results["documents"] else []
-    distances = results["distances"][0] if results["distances"] else []
+    documents = results.get("documents", [[]])[0]
+    distances = results.get("distances", [[]])[0]
+    relevant = [
+        doc
+        for doc, distance in zip(documents, distances, strict=False)
+        if is_relevant(distance)
+    ]
 
-    # Guardrail: Reject out-of-scope queries (e.g. cricket scores)
-    relevant_docs = [doc for doc, dist in zip(docs, distances) if dist < 0.72]
-
-    if not relevant_docs:
+    if not relevant:
         return (
             "### Out of Scope\n"
-            "I am **KubeSopt AI**, specialized strictly in **Kubernetes cluster telemetry, ML scheduling decisions, and pod diagnostics**. "
-            "Your question does not match any cluster metrics or Kubernetes documentation in my vector store.",
+            "I am **KubeSopt AI**, specialized in Kubernetes cluster telemetry, "
+            "ML scheduling decisions, and pod diagnostics. Your question does not "
+            "match any cluster metrics or Kubernetes documentation in my vector store.",
             [],
             "Guardrail Blocked",
         )
 
-    context = "\n\n".join(f"- {doc}" for doc in relevant_docs)
-    system_prompt = (
-        "You are KubeSopt AI, an expert Kubernetes & ML scheduling observability assistant. "
-        "Answer the user's question clearly, concisely, and naturally using ONLY the retrieved cluster telemetry and docs below. "
-        "Cite exact numbers (CPU %, predicted 5m CPU %, RAM MB, ML scores) from the context.\n\n"
-        f"Retrieved Context:\n{context}\n\nUser Question: {question}"
-    )
+    context = "\n\n".join(f"- {doc}" for doc in relevant)
+    prompt = build_prompt(question, context)
 
-    # 1. Cloud Primary: Google Gemini 2.5 Flash
-    if backend in ("Auto (Gemini -> Local Qwen)", "Cloud (Gemini 2.5 Flash)"):
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if api_key:
-            try:
-                from google import genai
-                ai_client = genai.Client(api_key=api_key)
-                response = ai_client.models.generate_content(model="gemini-2.5-flash", contents=system_prompt)
-                return response.text, relevant_docs, "Gemini 2.5 Flash (Cloud)"
-            except Exception as e:
-                print(f"[WARN] Gemini failed ({e}), falling back to local Ollama...")
+    if backend in (AUTO_BACKEND, CLOUD_BACKEND):
+        answer = ask_gemini(prompt)
+        if answer:
+            return answer, relevant, "Gemini 2.5 Flash (Cloud)"
 
-    # 2. Local Edge Fallback: Ollama Qwen 8B
-    if backend in ("Auto (Gemini -> Local Qwen)", "Local Edge (Ollama Qwen)"):
-        try:
-            ollama_resp = requests.post(
-                "http://localhost:11434/api/generate",
-                json={"model": OLLAMA_MODEL, "prompt": system_prompt, "stream": False},
-                timeout=120,
-            )
-            if ollama_resp.status_code == 200:
-                return ollama_resp.json().get("response", ""), relevant_docs, f"Ollama {OLLAMA_MODEL} (Local Edge)"
-        except Exception as e:
-            print(f"[WARN] Ollama failed: {e}")
+    if backend in (AUTO_BACKEND, LOCAL_BACKEND):
+        answer = ask_ollama(prompt)
+        if answer:
+            return answer, relevant, f"Ollama {settings.ollama_model} (Local Edge)"
 
     return (
-        "### Grounded Telemetry Retrieval *(Check GEMINI_API_KEY or start `ollama serve`)*\n\n"
-        + "\n\n".join(f"- {doc}" for doc in relevant_docs),
-        relevant_docs,
+        "### Grounded Telemetry Retrieval\n"
+        "*(Set `GEMINI_API_KEY` or start `ollama serve` for a generated answer.)*\n\n"
+        + "\n\n".join(f"- {doc}" for doc in relevant),
+        relevant,
         "Vector Retrieval Only",
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="KubeSopt RAG assistant")
+    parser.add_argument("--reindex", action="store_true", help="rebuild the vector index and exit")
+    parser.add_argument("--ask", help="ask a question from the command line")
+    parser.add_argument("--backend", default=AUTO_BACKEND, choices=BACKENDS)
+    parser.add_argument("--n-results", type=int, default=3)
+    args = parser.parse_args()
+
+    if args.reindex:
+        print(refresh_index(force=True))
+        return
+    if args.ask:
+        answer, sources, engine = ask_kubesopt_rag(
+            args.ask, backend=args.backend, n_results=args.n_results
+        )
+        print(f"Engine: {engine}\n")
+        print(answer)
+        print("\nSources:")
+        for source in sources:
+            print(f"- {source[:160]}...")
+        return
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
