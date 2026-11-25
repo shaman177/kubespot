@@ -195,13 +195,20 @@ def is_relevant(distance: float | None, threshold: float | None = None) -> bool:
     return float(distance) <= (settings.rag_max_distance if threshold is None else threshold)
 
 
-def build_prompt(question: str, context: str) -> str:
+def build_prompt(question: str, context: str, live: str = "") -> str:
+    live_block = (
+        f"\n\nLive cluster state (measured now via kubectl - treat it as ground "
+        f"truth for counts, node names and pod status):\n{live}\n"
+        if live
+        else ""
+    )
     return (
         "You are KubeSopt AI, an expert Kubernetes and ML scheduling observability "
-        "assistant. Answer clearly and concisely using ONLY the retrieved context. "
+        "assistant. Answer clearly and concisely using the retrieved context and "
+        "the live cluster state. "
         "Cite exact numbers (CPU %, predicted 5m CPU %, RAM MB, ML scores) when they "
         "appear. If the context is insufficient, say so instead of inventing facts.\n\n"
-        f"Retrieved context:\n{context}\n\n"
+        f"Retrieved context:\n{context}{live_block}\n"
         f"User question: {question}"
     )
 
@@ -276,6 +283,13 @@ def ask_kubesopt_rag(
     n_results: int = 3,
 ) -> tuple[str, list[str], str]:
     """Return ``(answer, retrieved_documents, engine_used)``."""
+    try:
+        from cluster_sync import cluster_snapshot, live_context, sync_decisions
+
+        sync_decisions()  # pull new pod-side decisions before indexing
+        live = live_context(cluster_snapshot())
+    except Exception:  # noqa: BLE001 - RAG must work fully offline
+        live = ""
     refresh_index()
     collection = _collection()
     results = collection.query(
@@ -292,7 +306,7 @@ def ask_kubesopt_rag(
         if is_relevant(distance)
     ]
 
-    if not relevant:
+    if not relevant and not live:
         return (
             "### Out of Scope\n"
             "I am **KubeSopt AI**, specialized in Kubernetes cluster telemetry, "
@@ -303,7 +317,7 @@ def ask_kubesopt_rag(
         )
 
     context = "\n\n".join(f"- {doc}" for doc in relevant)
-    prompt = build_prompt(question, context)
+    prompt = build_prompt(question, context, live)
 
     if backend in (AUTO_BACKEND, CLOUD_BACKEND):
         answer = ask_gemini(prompt)
