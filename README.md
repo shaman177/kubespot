@@ -52,6 +52,41 @@ flowchart LR
 
 ## Quickstart
 
+### 0. One command (recommended)
+
+```powershell
+.\run.ps1
+```
+
+or on Linux/macOS:
+
+```bash
+./run.ps1 # PowerShell Core: pwsh ./run.ps1
+```
+
+`run.ps1` brings the **whole project live** in one step:
+
+1. Creates `venv` and installs requirements if missing, trains the model if missing.
+2. Starts Docker Desktop if the daemon is down.
+3. Creates/reuses the kind cluster and runs `setup.ps1` (build, load, deploy) when needed.
+4. Starts the Prometheus (`:9090`) and ML service (`:8000`) port-forwards.
+5. Starts the Node Lab service (`:8100`) and the Streamlit dashboard (`:8501`).
+6. Waits for every health endpoint and prints a status table with all URLs.
+
+Flags:
+
+| Flag | Effect |
+|---|---|
+| `-Terminal` | Also open a window with the live monitoring terminal (`scripts/terminal.py`). |
+| `-Open` | Open the dashboard in the browser when it is ready. |
+| `-Setup` | Force a rebuild/redeploy of the cluster first. |
+| `-Stop` | Stop everything the script started (logs stay in `.run/`). |
+
+In VS Code: **Terminal → Run Build Task** (`Ctrl+Shift+B`) runs `run.ps1`;
+the Tasks menu also has *start + monitoring terminal*, *stop everything*, and
+*setup cluster*. Debug configs for the Node Lab, ML service, dashboard,
+scheduler and terminal are under **Run and Debug**.
+
 ### 1. Install
 
 ```powershell
@@ -258,19 +293,23 @@ key, or Ollama.
 
 ```
 .
+├── run.ps1                   # one command: start/stop the whole project
 ├── scheduler.py             # custom scheduler loop
 ├── placement.py             # pure node filters
 ├── scoring.py               # shared features + score
+├── simulation.py            # Node Lab capacity model (create nodes, allocate)
+├── node_service.py          # Node Lab REST API + SSE/terminal endpoints
 ├── telemetry.py             # synthetic dataset
 ├── train-model.py           # training
 ├── ml_service.py            # FastAPI inference
 ├── rag_engine.py            # ChromaDB + LLM fallback
-├── dashboard.py             # Streamlit UI
+├── dashboard.py             # Streamlit UI (Audit / Node Lab / RAG)
 ├── accuracy_tracker.py      # closed-loop validation
 ├── deploy/                  # Kubernetes manifests
 ├── docs/knowledge/          # RAG corpus
-├── scripts/                 # smoke test, log fetch
+├── scripts/                 # terminal.py (live monitor), smoke test, log fetch
 ├── tests/                   # pytest suite
+├── .vscode/                 # run tasks + debug configs
 └── Dockerfile.{ml,scheduler,dashboard}
 ```
 
