@@ -11,7 +11,7 @@ import requests
 import streamlit as st
 
 from accuracy_tracker import load_checks, summarize_checks
-from cluster_sync import cluster_snapshot, live_context, service_health, sync_decisions
+from cluster_sync import cluster_snapshot, live_context, sync_decisions
 from config import settings
 
 st.set_page_config(
@@ -42,14 +42,6 @@ def load_snapshot() -> dict:
         return cluster_snapshot()
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "error": str(exc), "nodes": [], "pods": [], "events": []}
-
-
-@st.cache_data(ttl=15)
-def load_health() -> dict:
-    try:
-        return service_health()
-    except Exception as exc:  # noqa: BLE001
-        return {"checks": {}, "error": str(exc)}
 
 
 @st.cache_data(ttl=5)
@@ -146,16 +138,6 @@ with tab_live:
             "Decision log is local-only (scheduler pod unreachable: "
             f"{sync_status.get('error', 'unknown')[:120]})."
         )
-
-    health = load_health()
-    checks = health.get("checks", {})
-    if checks:
-        cols = st.columns(len(checks))
-        for col, check in zip(cols, checks.values(), strict=False):
-            badge = "🟢" if check["ok"] else "🔴"
-            col.metric(check["name"], f"{badge} UP" if check["ok"] else f"{badge} DOWN")
-    else:
-        st.info("No service health data (Docker/kubectl not reachable).")
 
     snapshot = load_snapshot()
     if not snapshot.get("available"):
