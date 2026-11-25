@@ -15,3 +15,7 @@ htmlcov/
 chroma_db/
 .kubesopt/
 prediction_checks.jsonl
+
+# Node Lab capacity state + run.ps1 process/log files
+lab_state.json
+.run/
