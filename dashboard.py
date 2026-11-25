@@ -11,6 +11,7 @@ import requests
 import streamlit as st
 
 from accuracy_tracker import load_checks, summarize_checks
+from cluster_sync import cluster_snapshot, live_context, service_health, sync_decisions
 from config import settings
 
 st.set_page_config(
@@ -26,6 +27,31 @@ st.caption(
 
 
 # --------------------------------------------------------------------- loading
+@st.cache_data(ttl=30)
+def sync_log() -> dict:
+    """Merge the scheduler pod's decision log into the local JSONL before reading."""
+    try:
+        return sync_decisions()
+    except Exception as exc:  # noqa: BLE001 - dashboard must render offline
+        return {"available": False, "error": str(exc), "merged": 0, "added": 0}
+
+
+@st.cache_data(ttl=30)
+def load_snapshot() -> dict:
+    try:
+        return cluster_snapshot()
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "error": str(exc), "nodes": [], "pods": [], "events": []}
+
+
+@st.cache_data(ttl=15)
+def load_health() -> dict:
+    try:
+        return service_health()
+    except Exception as exc:  # noqa: BLE001
+        return {"checks": {}, "error": str(exc)}
+
+
 @st.cache_data(ttl=5)
 def load_logs(path: str) -> list[dict]:
     file = Path(path)
@@ -91,6 +117,7 @@ def lab_delete(path: str) -> tuple[bool, str]:
         return False, "Node Lab service is unreachable"
 
 
+sync_status = sync_log()
 logs = load_logs(str(settings.log_file))
 scheduled = [
     entry
@@ -101,9 +128,87 @@ unschedulable = [entry for entry in logs if entry.get("status") == "unschedulabl
 meta = load_model_meta(str(settings.model_meta_path))
 accuracy = load_accuracy()
 
-tab_audit, tab_lab, tab_rag = st.tabs(
-    ["Scheduling Audit", "Node Lab", "RAG Assistant"]
+tab_live, tab_audit, tab_lab, tab_rag = st.tabs(
+    ["Live Monitor", "Scheduling Audit", "Node Lab", "RAG Assistant"]
 )
+
+
+# ----------------------------------------------------------------- live monitor
+with tab_live:
+    if sync_status.get("available"):
+        st.caption(
+            f"Decision log synced with the scheduler pod: "
+            f"{sync_status.get('merged', 0)} entries "
+            f"(+{sync_status.get('added', 0)} new) at {sync_status.get('synced_at', '?')}"
+        )
+    else:
+        st.caption(
+            "Decision log is local-only (scheduler pod unreachable: "
+            f"{sync_status.get('error', 'unknown')[:120]})."
+        )
+
+    health = load_health()
+    checks = health.get("checks", {})
+    if checks:
+        cols = st.columns(len(checks))
+        for col, check in zip(cols, checks.values(), strict=False):
+            badge = "🟢" if check["ok"] else "🔴"
+            col.metric(check["name"], f"{badge} UP" if check["ok"] else f"{badge} DOWN")
+    else:
+        st.info("No service health data (Docker/kubectl not reachable).")
+
+    snapshot = load_snapshot()
+    if not snapshot.get("available"):
+        st.warning(
+            f"Live cluster unavailable: {snapshot.get('error', 'unknown')[:200]}"
+        )
+    else:
+        nodes = snapshot.get("nodes", [])
+        pods = snapshot.get("pods", [])
+        events = snapshot.get("events", [])
+
+        n1, n2, n3, n4 = st.columns(4)
+        ready_count = sum(1 for node in nodes if node["status"] == "Ready")
+        user_pods = [
+            pod for pod in pods if pod["namespace"] not in ("kube-system", "monitoring")
+        ]
+        n1.metric("Context", snapshot.get("context", "-"))
+        n2.metric("Nodes Ready", f"{ready_count}/{len(nodes)}")
+        n3.metric("Pods (all)", len(pods))
+        n4.metric("Pods (user)", len(user_pods))
+
+        left, right = st.columns(2)
+        with left:
+            st.markdown("#### Live nodes")
+            st.dataframe(pd.DataFrame(nodes), width="stretch", hide_index=True)
+        with right:
+            st.markdown("#### Live pods (user namespaces)")
+            st.dataframe(pd.DataFrame(user_pods), width="stretch", hide_index=True)
+
+        st.markdown("#### Recent cluster events")
+        if events:
+            st.dataframe(pd.DataFrame(events), width="stretch", hide_index=True)
+        else:
+            st.caption("No cluster events in the last hour (they expire quickly).")
+
+        with st.expander("Live state injected into RAG prompts"):
+            st.code(live_context(snapshot), language="text")
+
+    st.markdown("#### Latest scheduling decisions")
+    if logs:
+        feed_rows = [
+            {
+                "Time": str(entry.get("timestamp", ""))[:19],
+                "Pod": str(entry.get("pod", "")).replace("default/", ""),
+                "Status": entry.get("status"),
+                "Node": entry.get("selected_node") or "-",
+                "Score": entry.get("winning_score"),
+            }
+            for entry in list(reversed(logs))[:10]
+        ]
+        st.dataframe(pd.DataFrame(feed_rows), width="stretch", hide_index=True)
+    else:
+        st.info("No scheduling decisions yet.")
 
 
 # -----------------------------------------------------------------audit trail
@@ -113,15 +218,15 @@ with tab_audit:
     }
 
     col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Nodes Observed", len(selected_nodes) or "â€”")
+    col1.metric("Nodes Observed", len(selected_nodes) or "—")
     col2.metric("ML Scheduling Decisions", len(scheduled))
     col3.metric(
-        "Model RÂ²",
-        f"{meta['r2']:.4f}" if isinstance(meta.get("r2"), (int, float)) else "â€”",
+        "Model R²",
+        f"{meta['r2']:.4f}" if isinstance(meta.get("r2"), (int, float)) else "—",
     )
     col4.metric(
         "Prediction MAE",
-        f"{accuracy['mae']:.2f}%" if accuracy.get("mae") is not None else "â€”",
+        f"{accuracy['mae']:.2f}%" if accuracy.get("mae") is not None else "—",
     )
     col5.metric("Unschedulable Events", len(unschedulable))
 
@@ -186,15 +291,29 @@ with tab_audit:
                 chosen_entry = label_to_entry[chosen_label]
                 candidates = chosen_entry.get("candidates", [])
                 if candidates:
-                    chart_data = pd.DataFrame(
-                        {
-                            "Node": [c.get("node_name") for c in candidates],
-                            "Suitability score": [
-                                c.get("suitability_score") for c in candidates
-                            ],
-                        }
-                    ).set_index("Node")
-                    st.bar_chart(chart_data)
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "Node": c.get("node_name"),
+                                    "Suitability score": c.get("suitability_score"),
+                                    "CPU now (%)": c.get("cpu_now"),
+                                    "Pred 5m CPU (%)": c.get("predicted_cpu_5m"),
+                                    "Free RAM (MB)": c.get("ram_avail_mb"),
+                                    "Pods": c.get("pod_count"),
+                                    "Selected": (
+                                        "✓"
+                                        if c.get("node_name")
+                                        == chosen_entry.get("selected_node")
+                                        else ""
+                                    ),
+                                }
+                                for c in candidates
+                            ]
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
                     with st.expander("Why were other nodes rejected?"):
                         rejected = chosen_entry.get("filtered_out", [])
                         if rejected:
@@ -205,19 +324,6 @@ with tab_audit:
                             "Tie-break: "
                             f"{chosen_entry.get('tie_break', {}).get('rule', 'n/a')}"
                         )
-
-            if len(scheduled) > 1:
-                st.markdown("#### Winning score over time")
-                timeline = pd.DataFrame(
-                    {
-                        "Time": [entry.get("timestamp", "") for entry in scheduled],
-                        "Winning score": [
-                            entry.get("winning_score") for entry in scheduled
-                        ],
-                    }
-                )
-                timeline["Time"] = pd.to_datetime(timeline["Time"], errors="coerce")
-                st.line_chart(timeline.set_index("Time"))
 
             st.download_button(
                 "Download decision log (JSONL)",
@@ -245,7 +351,7 @@ with tab_lab:
     else:
         ml_badge = "ML service" if lab_state.get("ml_service", {}).get("usable") else "momentum proxy"
         st.caption(
-            f"Capacity model backed by `{settings.lab_url}` â€” scoring with **{ml_badge}**. "
+            f"Capacity model backed by `{settings.lab_url}` — scoring with **{ml_badge}**. "
             "kind cannot add nodes at runtime, so the lab models them and runs the "
             "same filters and score as `scheduler.py`."
         )
@@ -455,11 +561,11 @@ with tab_lab:
                             "Placement": ", ".join(
                                 f"{p['node']} ({p['score']})" for p in placements
                             )
-                            or "â€”",
+                            or "—",
                             "Predicted CPU 5m": ", ".join(
                                 f"{p['predicted_cpu_5m']}%" for p in placements
                             )
-                            or "â€”",
+                            or "—",
                         }
                     )
                 st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
@@ -467,12 +573,12 @@ with tab_lab:
                 delete_id = st.selectbox(
                     "Release a workload",
                     [
-                        f"{workload['name']} Â· {workload['id']}"
+                        f"{workload['name']} · {workload['id']}"
                         for workload in workloads
                     ],
                 )
                 if st.button("Delete workload"):
-                    workload_id = delete_id.split("Â·")[-1].strip()
+                    workload_id = delete_id.split("·")[-1].strip()
                     ok, error = lab_delete(f"/workloads/{workload_id}")
                     if not ok:
                         st.error(error)
@@ -527,7 +633,9 @@ with tab_rag:
     st.subheader("Ask KubeSopt RAG Assistant")
     st.caption(
         "Indexes `docs/knowledge/` plus every scheduling decision in "
-        "`scheduling_logs.jsonl`. Refuses questions outside that corpus."
+        "`scheduling_logs.jsonl` (auto-synced from the scheduler pod), and injects "
+        "a live `kubectl` snapshot of nodes/pods into every prompt so counts are "
+        "measured, not remembered."
     )
     llm_backend = st.radio(
         "Inference backend",
