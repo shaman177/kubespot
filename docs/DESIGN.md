@@ -111,8 +111,10 @@ central log shipper.
 - **Service health** probes Docker, the scheduler deployment, the ML service,
   Prometheus and the Node Lab.
 
-The dashboard's **Live Monitor** tab shows that health grid, live node/pod/event
-tables, the synced decision feed and the state injected into RAG prompts. The
+The dashboard's **Live Monitor** tab shows live node/pod/event tables, the
+synced decision feed and the state injected into RAG prompts. Service health
+(Docker, scheduler, ML, Prometheus, Node Lab) is available from
+`cluster_sync.service_health()` and `run.ps1`'s startup table. The
 audit tab shows decision counts, observed nodes, model R², prediction MAE,
 unschedulable events, a candidate score table and rejection reasons.
 
