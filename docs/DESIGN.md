@@ -87,16 +87,34 @@ central log shipper.
   documents are upserted and removed documents are deleted.
 - **Guardrail:** cosine distance must be at or below `KUBESOPT_RAG_MAX_DISTANCE`
   (default 0.72), otherwise the answer is refused as out of scope.
-- **Prompting:** the model is instructed to use only retrieved context, cite
-  numbers, and admit insufficient context.
+- **Prompting:** every prompt includes a live `kubectl` snapshot (node names,
+  readiness, pod phases) from `cluster_sync.live_context()` so questions like
+  "how many nodes are there?" are answered from measured state instead of the
+  corpus. The model is instructed to cite numbers and admit insufficient
+  context.
+- **Sync before indexing:** each query first merges the scheduler pod's decision
+  log into the local `scheduling_logs.jsonl`, so freshly bound pods are indexed
+  immediately.
 - **Backends:** Gemini is tried first when a key exists, then Ollama. The engine
   used is surfaced in the UI.
 
 ## Observability
 
-The dashboard reads only files and model metadata. It shows decision counts,
-observed nodes, model R², prediction MAE, unschedulable events, a candidate score
-bar chart, rejection reasons, and a score timeline.
+`cluster_sync.py` is the single bridge between the cluster and the UI:
+
+- **Decision log sync** unions the pod-side log (hostPath
+  `/var/log/kubesopt/scheduling_logs.jsonl`) with the local file, de-duplicated
+  by `(timestamp, pod, status)`. Local rows are never discarded; when kubectl is
+  unavailable the sync fails soft and the dashboard keeps rendering local data.
+- **Live snapshot** reads nodes, pods and events with `kubectl` (short-lived,
+  shell-free subprocesses, auto-selecting a `kubesopt` context).
+- **Service health** probes Docker, the scheduler deployment, the ML service,
+  Prometheus and the Node Lab.
+
+The dashboard's **Live Monitor** tab shows that health grid, live node/pod/event
+tables, the synced decision feed and the state injected into RAG prompts. The
+audit tab shows decision counts, observed nodes, model R², prediction MAE,
+unschedulable events, a candidate score table and rejection reasons.
 
 ## Why not a kube-scheduler plugin?
 
