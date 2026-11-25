@@ -40,8 +40,9 @@ kubectl -n kubesopt scale deployment/kubesopt-scheduler --replicas=0
 ```
 
 Decisions are appended to `/var/log/kubesopt/scheduling_logs.jsonl` on the node
-that runs the scheduler, so they survive pod restarts. Copy them to the laptop
-before the dashboard reads them:
+that runs the scheduler, so they survive pod restarts. The dashboard and the RAG
+engine call `cluster_sync.sync_decisions()` automatically, which merges the pod
+log into the local file (union, never discards local rows). To copy manually:
 
 ```powershell
 .\scripts\fetch_logs.ps1
@@ -64,6 +65,13 @@ curl http://localhost:8000/health
 curl -s http://localhost:9090/-/ready
 kubectl -n kubesopt get nodes
 kubectl get pods -o wide
+```
+
+One-shot view of every service the dashboard monitors (Docker, scheduler, ML,
+Prometheus, Node Lab):
+
+```bash
+python -c "import json, cluster_sync; print(json.dumps(cluster_sync.service_health(), indent=2))"
 ```
 
 Predict manually:
