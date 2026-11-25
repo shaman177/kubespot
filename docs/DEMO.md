@@ -9,7 +9,8 @@ python scheduler.py
 streamlit run dashboard.py
 ```
 
-Have the dashboard open on the audit trail and the RAG panel.
+Have the dashboard open on the **Live Monitor** tab first (health grid, live
+nodes/pods), then the audit trail and the RAG panel.
 
 ## 1. Show the problem (20s)
 
@@ -35,7 +36,7 @@ In the dashboard:
 
 - Decision count and observed nodes.
 - Last decisions table with predicted CPU and score.
-- Candidate comparison chart for the selected decision.
+- Candidate comparison table for the selected decision (winner marked ✓).
 - Expand "Why were other nodes rejected?" and read a rejection reason.
 - Mention tie-breaking when both kind workers report identical metrics.
 
