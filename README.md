@@ -23,7 +23,10 @@ flowchart LR
     B -->|V1Binding| G[Kubernetes API]
     B --> L
     L --> H[rag_engine.py<br/>ChromaDB + Gemini/Qwen]
-    H --> I[dashboard.py<br/>Streamlit]
+    L --> S[cluster_sync.py<br/>log merge + live kubectl state]
+    S --> H
+    S --> I[dashboard.py<br/>Streamlit]
+    H --> I
     L --> I
 ```
 
@@ -37,8 +40,9 @@ flowchart LR
 | `telemetry.py` | Reproducible synthetic dataset generator. |
 | `train-model.py` | Trains the XGBoost regressor and writes `model_meta.json`. |
 | `ml_service.py` | FastAPI inference service (`/health`, `/predict`). |
-| `rag_engine.py` | Incremental ChromaDB index over docs + decisions; Gemini → Ollama → retrieval fallback. |
-| `dashboard.py` | Streamlit audit trail, candidate charts, filters and RAG chat. |
+| `rag_engine.py` | Incremental ChromaDB index over docs + decisions; Gemini → Ollama → retrieval fallback; live `kubectl` snapshot injected into every prompt. |
+| `cluster_sync.py` | Merges the scheduler pod's decision log into the local JSONL, reads live nodes/pods/events, probes service health. |
+| `dashboard.py` | Streamlit Live Monitor (health, live cluster, decision feed), audit trail, candidate tables and RAG chat. |
 | `accuracy_tracker.py` | Closed-loop validation: compares predicted CPU with the real value five minutes later. |
 | `deploy/` | Namespace, RBAC, ML service, scheduler, and an optional Prometheus + node-exporter bundle. |
 | `docs/knowledge/` | Markdown indexed by the RAG assistant. |
@@ -283,8 +287,10 @@ key, or Ollama.
   discovery role). If your setup differs, set `KUBESOPT_NODE_EXPORTER_PORT` or
   adapt `metric_for_node`.
 - The in-cluster scheduler writes decisions to `/var/log/kubesopt` on the node
-  (`hostPath`), so they survive pod restarts. Use `scripts/fetch_logs.ps1` to copy
-  them locally. The directory is not replicated across nodes; run one scheduler
+  (`hostPath`), so they survive pod restarts. `cluster_sync.sync_decisions()`
+  merges them into the local file automatically whenever the dashboard loads or
+  the RAG engine answers (`scripts/fetch_logs.ps1` still works for a manual
+  copy). The directory is not replicated across nodes; run one scheduler
   replica.
 - Prometheus and ML requests time out after `KUBESOPT_HTTP_TIMEOUT` seconds and
   fall back to heuristics rather than block scheduling indefinitely.
@@ -295,6 +301,7 @@ key, or Ollama.
 .
 ├── run.ps1                   # one command: start/stop the whole project
 ├── scheduler.py             # custom scheduler loop
+├── cluster_sync.py          # sync: pod log <-> local, live kubectl, health
 ├── placement.py             # pure node filters
 ├── scoring.py               # shared features + score
 ├── simulation.py            # Node Lab capacity model (create nodes, allocate)
@@ -303,7 +310,7 @@ key, or Ollama.
 ├── train-model.py           # training
 ├── ml_service.py            # FastAPI inference
 ├── rag_engine.py            # ChromaDB + LLM fallback
-├── dashboard.py             # Streamlit UI (Audit / Node Lab / RAG)
+├── dashboard.py             # Streamlit UI (Live Monitor / Audit / Node Lab / RAG)
 ├── accuracy_tracker.py      # closed-loop validation
 ├── deploy/                  # Kubernetes manifests
 ├── docs/knowledge/          # RAG corpus
