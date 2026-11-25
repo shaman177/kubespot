@@ -90,6 +90,15 @@ class Settings:
     http_timeout: float = field(
         default_factory=lambda: float(_env("KUBESOPT_HTTP_TIMEOUT", "10"))
     )
+    lab_state_path: Path = field(
+        default_factory=lambda: _path("KUBESOPT_LAB_STATE", "lab_state.json")
+    )
+    lab_url: str = field(
+        default_factory=lambda: _env("KUBESOPT_LAB_URL", "http://localhost:8100")
+    )
+    lab_port: int = field(
+        default_factory=lambda: int(_env("KUBESOPT_LAB_PORT", "8100"))
+    )
     dry_run: bool = field(default_factory=lambda: _bool("KUBESOPT_DRY_RUN", False))
 
     @property
