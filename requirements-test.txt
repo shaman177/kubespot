@@ -1,10 +1,17 @@
+alembic>=1.13,<2
 fastapi==0.163.1
+httpx>=0.28,<1
 joblib>=1.4,<2
 kubernetes==37.0.2
 numpy>=1.26,<3
 pandas==3.1.1
+pgvector>=0.3,<1
+prometheus-client>=0.20,<1
+psycopg[binary]>=3.2,<4
 python-dotenv>=1.0,<2
 pytest>=8,<9
+PyYAML>=6.0,<7
 requests>=2.31,<3
 ruff>=0.6,<1
+sqlalchemy>=2.0,<3
 xgboost==3.4.1

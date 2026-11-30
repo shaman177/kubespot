@@ -1,13 +1,16 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "shared"]
 addopts = "-q"
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-exclude = ["venv", "chroma_db", "__pycache__"]
+exclude = ["venv", "chroma_db", "__pycache__", "frontend", "scheduler-go", "backend/alembic/versions"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["backend", "kubespot_common", "services"]

@@ -1,0 +1,645 @@
+"""Public /api/v1 endpoints + SSE stream for the KubeSpot dashboard and services."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from sqlalchemy import desc, func, or_, select
+from sqlalchemy.orm import Session
+
+from backend.app.db import check_db_ready, get_db
+from backend.app.models import (
+    Action,
+    AuditLog,
+    ClusterEvent,
+    Decision,
+    EvaluationRun,
+    Forecast,
+    ForecastEvaluation,
+    MetricSample,
+    Node,
+    Policy,
+    Workload,
+)
+from backend.app.schemas import AssistantQueryIn
+from backend.app.sse import broker
+from kubespot_common.config import settings
+from kubespot_common.http import request_json
+from kubespot_common.observability import error_payload
+
+router = APIRouter(prefix="/api/v1", tags=["public"])
+DbSession = Annotated[Session, Depends(get_db)]
+
+
+def _serialize_dt(dt: Any) -> str | None:
+    return dt.isoformat() if dt is not None else None
+
+
+@router.get("/nodes")
+def list_nodes(db: DbSession) -> dict[str, Any]:
+    nodes = db.scalars(select(Node).order_by(Node.name)).all()
+    items: list[dict[str, Any]] = []
+    for node in nodes:
+        latest_metric = db.scalar(
+            select(MetricSample)
+            .where(MetricSample.node_name == node.name)
+            .order_by(desc(MetricSample.ts), desc(MetricSample.id))
+            .limit(1)
+        )
+        latest_forecast = db.scalar(
+            select(Forecast)
+            .where(Forecast.node_name == node.name)
+            .order_by(desc(Forecast.created_at), desc(Forecast.id))
+            .limit(1)
+        )
+        pod_count = db.scalar(
+            select(func.count(Workload.id)).where(
+                Workload.node_name == node.name,
+                Workload.phase.notin_(["Succeeded", "Failed"]),
+            )
+        )
+        items.append(
+            {
+                "name": node.name,
+                "internal_ip": node.internal_ip,
+                "ready": node.ready,
+                "unschedulable": node.unschedulable,
+                "status": node.status,
+                "roles": node.roles,
+                "kubelet_version": node.kubelet_version,
+                "cpu_allocatable_cores": node.cpu_allocatable_cores,
+                "memory_allocatable_mb": node.memory_allocatable_mb,
+                "labels": node.labels,
+                "taints": node.taints,
+                "pod_count": int(pod_count or 0),
+                "updated_at": _serialize_dt(node.updated_at),
+                "metrics": (
+                    {
+                        "ts": _serialize_dt(latest_metric.ts),
+                        "cpu_pct": latest_metric.cpu_pct,
+                        "cpu_1m_ago_pct": latest_metric.cpu_1m_ago_pct,
+                        "cpu_5m_avg_pct": latest_metric.cpu_5m_avg_pct,
+                        "memory_pct": latest_metric.memory_pct,
+                        "memory_5m_avg_pct": latest_metric.memory_5m_avg_pct,
+                        "ram_avail_mb": latest_metric.ram_avail_mb,
+                        "pod_count": latest_metric.pod_count,
+                        "unavailable_reason": latest_metric.unavailable_reason,
+                        "source": latest_metric.source,
+                    }
+                    if latest_metric
+                    else None
+                ),
+                "forecast": (
+                    {
+                        "created_at": _serialize_dt(latest_forecast.created_at),
+                        "target_at": _serialize_dt(latest_forecast.target_at),
+                        "predicted_cpu_pct": latest_forecast.predicted_cpu_pct,
+                        "predicted_memory_pct": latest_forecast.predicted_memory_pct,
+                        "spare_cpu_pct": latest_forecast.spare_cpu_pct,
+                        "spare_memory_mb": latest_forecast.spare_memory_mb,
+                        "model_name": latest_forecast.model_name,
+                        "model_version": latest_forecast.model_version,
+                        "source": latest_forecast.source,
+                    }
+                    if latest_forecast
+                    else None
+                ),
+            }
+        )
+    return {"nodes": items}
+
+
+@router.get("/pods")
+def list_pods(
+    db: DbSession,
+    namespace: str | None = None,
+    phase: str | None = None,
+) -> dict[str, Any]:
+    stmt = select(Workload).order_by(Workload.namespace, Workload.name)
+    if namespace:
+        stmt = stmt.where(Workload.namespace == namespace)
+    if phase:
+        stmt = stmt.where(Workload.phase == phase)
+    rows = db.scalars(stmt).all()
+    return {
+        "pods": [
+            {
+                "id": r.id,
+                "namespace": r.namespace,
+                "name": r.name,
+                "uid": r.uid,
+                "node_name": r.node_name,
+                "phase": r.phase,
+                "ready": r.ready,
+                "restarts": r.restarts,
+                "scheduler_name": r.scheduler_name,
+                "workload_class": r.workload_class,
+                "priority": r.priority,
+                "deadline_at": _serialize_dt(r.deadline_at),
+                "interruptible": r.interruptible,
+                "checkpointable": r.checkpointable,
+                "cpu_requested_cores": r.cpu_requested_cores,
+                "memory_requested_mb": r.memory_requested_mb,
+                "labels": r.labels,
+                "annotations": r.annotations,
+                "updated_at": _serialize_dt(r.updated_at),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/events")
+def list_events(
+    db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> dict[str, Any]:
+    rows = db.scalars(
+        select(ClusterEvent).order_by(desc(ClusterEvent.ts), desc(ClusterEvent.id)).limit(limit)
+    ).all()
+    return {
+        "events": [
+            {
+                "id": r.id,
+                "ts": _serialize_dt(r.ts),
+                "namespace": r.namespace,
+                "event_type": r.event_type,
+                "involved_object": r.involved_object,
+                "reason": r.reason,
+                "message": r.message,
+                "source": r.source,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/forecasts")
+def list_forecasts(
+    db: DbSession,
+    node_name: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 120,
+) -> dict[str, Any]:
+    stmt = select(Forecast).order_by(desc(Forecast.created_at), desc(Forecast.id)).limit(limit)
+    if node_name:
+        stmt = stmt.where(Forecast.node_name == node_name)
+    rows = db.scalars(stmt).all()
+
+    metric_stmt = (
+        select(MetricSample)
+        .order_by(desc(MetricSample.ts), desc(MetricSample.id))
+        .limit(limit)
+    )
+    if node_name:
+        metric_stmt = metric_stmt.where(MetricSample.node_name == node_name)
+    samples = db.scalars(metric_stmt).all()
+
+    return {
+        "forecasts": [
+            {
+                "id": r.id,
+                "node_name": r.node_name,
+                "created_at": _serialize_dt(r.created_at),
+                "target_at": _serialize_dt(r.target_at),
+                "horizon_seconds": r.horizon_seconds,
+                "predicted_cpu_pct": r.predicted_cpu_pct,
+                "predicted_memory_pct": r.predicted_memory_pct,
+                "spare_cpu_pct": r.spare_cpu_pct,
+                "spare_memory_mb": r.spare_memory_mb,
+                "model_name": r.model_name,
+                "model_version": r.model_version,
+                "source": r.source,
+                "correlation_id": r.correlation_id,
+            }
+            for r in rows
+        ],
+        "actuals": [
+            {
+                "id": s.id,
+                "node_name": s.node_name,
+                "ts": _serialize_dt(s.ts),
+                "cpu_pct": s.cpu_pct,
+                "memory_pct": s.memory_pct,
+                "ram_avail_mb": s.ram_avail_mb,
+                "pod_count": s.pod_count,
+                "unavailable_reason": s.unavailable_reason,
+                "source": s.source,
+            }
+            for s in samples
+        ],
+    }
+
+
+@router.get("/evaluation")
+def get_forecast_evaluation(
+    db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+) -> dict[str, Any]:
+    rows = db.scalars(
+        select(ForecastEvaluation)
+        .order_by(desc(ForecastEvaluation.evaluated_at), desc(ForecastEvaluation.id))
+        .limit(limit)
+    ).all()
+
+    by_model: dict[str, dict[str, list[float]]] = {}
+    for row in rows:
+        bucket = by_model.setdefault(row.model_name, {"cpu_err": [], "mem_err": []})
+        if row.cpu_abs_error is not None:
+            bucket["cpu_err"].append(row.cpu_abs_error)
+        if row.memory_abs_error is not None:
+            bucket["mem_err"].append(row.memory_abs_error)
+
+    models_summary: dict[str, Any] = {}
+    for model_name, errs in by_model.items():
+        c = errs["cpu_err"]
+        m = errs["mem_err"]
+        models_summary[model_name] = {
+            "checks": len(c),
+            "cpu_mae": round(sum(c) / len(c), 3) if c else None,
+            "cpu_rmse": round(math.sqrt(sum(e * e for e in c) / len(c)), 3) if c else None,
+            "memory_mae": round(sum(m) / len(m), 3) if m else None,
+            "memory_rmse": round(math.sqrt(sum(e * e for e in m) / len(m)), 3) if m else None,
+        }
+
+    real_checks = [r for r in rows if r.source != "synthetic"]
+    all_cpu_err = [r.cpu_abs_error for r in rows if r.cpu_abs_error is not None]
+    all_mem_err = [r.memory_abs_error for r in rows if r.memory_abs_error is not None]
+    return {
+        "summary": {
+            "total_checks": len(rows),
+            "real_checks": len(real_checks),
+            "cpu_mae": round(sum(all_cpu_err) / len(all_cpu_err), 3) if all_cpu_err else None,
+            "cpu_rmse": (
+                round(math.sqrt(sum(e * e for e in all_cpu_err) / len(all_cpu_err)), 3)
+                if all_cpu_err
+                else None
+            ),
+            "memory_mae": round(sum(all_mem_err) / len(all_mem_err), 3) if all_mem_err else None,
+            "memory_rmse": (
+                round(math.sqrt(sum(e * e for e in all_mem_err) / len(all_mem_err)), 3)
+                if all_mem_err
+                else None
+            ),
+        },
+        "models": models_summary,
+        "checks": [
+            {
+                "id": r.id,
+                "forecast_id": r.forecast_id,
+                "node_name": r.node_name,
+                "target_at": _serialize_dt(r.target_at),
+                "evaluated_at": _serialize_dt(r.evaluated_at),
+                "model_name": r.model_name,
+                "predicted_cpu_pct": r.predicted_cpu_pct,
+                "actual_cpu_pct": r.actual_cpu_pct,
+                "cpu_abs_error": r.cpu_abs_error,
+                "predicted_memory_pct": r.predicted_memory_pct,
+                "actual_memory_pct": r.actual_memory_pct,
+                "memory_abs_error": r.memory_abs_error,
+                "source": r.source,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/decisions")
+def list_decisions(
+    db: DbSession,
+    node: str | None = None,
+    status: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict[str, Any]:
+    stmt = select(Decision).order_by(desc(Decision.created_at)).limit(limit)
+    if node:
+        stmt = stmt.where(Decision.selected_node == node)
+    if status:
+        stmt = stmt.where(Decision.status == status)
+    rows = db.scalars(stmt).all()
+    return {
+        "decisions": [
+            {
+                "decision_id": r.decision_id,
+                "correlation_id": r.correlation_id,
+                "created_at": _serialize_dt(r.created_at),
+                "pod_namespace": r.pod_namespace,
+                "pod_name": r.pod_name,
+                "status": r.status,
+                "selected_node": r.selected_node,
+                "winning_score": r.winning_score,
+                "scoring_mode": r.scoring_mode,
+                "tie_break_rule": r.tie_break_rule,
+                "safety_verdict": r.safety_verdict,
+                "safety_reason": r.safety_reason,
+                "candidates": r.candidates,
+                "filtered_out": r.filtered_out,
+                "duration_ms": r.duration_ms,
+                "explanation": r.explanation,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/decisions/{decision_id}")
+def get_decision(decision_id: str, db: DbSession) -> dict[str, Any]:
+    row = db.get(Decision, decision_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=error_payload("not_found", f"Decision {decision_id!r} not found"),
+        )
+    return {
+        "decision_id": row.decision_id,
+        "correlation_id": row.correlation_id,
+        "created_at": _serialize_dt(row.created_at),
+        "pod_namespace": row.pod_namespace,
+        "pod_name": row.pod_name,
+        "status": row.status,
+        "selected_node": row.selected_node,
+        "winning_score": row.winning_score,
+        "scoring_mode": row.scoring_mode,
+        "tie_break_rule": row.tie_break_rule,
+        "safety_verdict": row.safety_verdict,
+        "safety_reason": row.safety_reason,
+        "candidates": row.candidates,
+        "filtered_out": row.filtered_out,
+        "duration_ms": row.duration_ms,
+        "explanation": row.explanation,
+    }
+
+
+@router.get("/actions")
+def list_actions(
+    db: DbSession,
+    action_type: str | None = None,
+    status: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict[str, Any]:
+    stmt = select(Action).order_by(desc(Action.created_at)).limit(limit)
+    if action_type:
+        stmt = stmt.where(Action.action_type == action_type)
+    if status:
+        stmt = stmt.where(Action.status == status)
+    rows = db.scalars(stmt).all()
+    return {
+        "actions": [
+            {
+                "action_id": r.action_id,
+                "correlation_id": r.correlation_id,
+                "decision_id": r.decision_id,
+                "created_at": _serialize_dt(r.created_at),
+                "updated_at": _serialize_dt(r.updated_at),
+                "action_type": r.action_type,
+                "source_component": r.source_component,
+                "target_workload": r.target_workload,
+                "target_node": r.target_node,
+                "requested_resources": r.requested_resources,
+                "status": r.status,
+                "safety_reason_code": r.safety_reason_code,
+                "safety_reason": r.safety_reason,
+                "timeline": r.timeline,
+            }
+            for r in rows
+        ]
+    }
+
+
+def _audit_query(
+    q: str | None, severity: str | None, actor: str | None, event_type: str | None
+) -> Any:
+    stmt = select(AuditLog).order_by(desc(AuditLog.created_at), desc(AuditLog.id))
+    if q:
+        like = f"%{q}%"
+        stmt = stmt.where(
+            or_(
+                AuditLog.message.ilike(like),
+                AuditLog.entity_id.ilike(like),
+                AuditLog.correlation_id.ilike(like),
+                AuditLog.event_type.ilike(like),
+            )
+        )
+    if severity:
+        stmt = stmt.where(AuditLog.severity == severity)
+    if actor:
+        stmt = stmt.where(AuditLog.actor == actor)
+    if event_type:
+        stmt = stmt.where(AuditLog.event_type == event_type)
+    return stmt
+
+
+@router.get("/audit")
+def list_audit(
+    db: DbSession,
+    q: str | None = None,
+    severity: str | None = None,
+    actor: str | None = None,
+    event_type: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    stmt = _audit_query(q, severity, actor, event_type)
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = db.scalars(stmt.limit(limit).offset(offset)).all()
+    return {
+        "total": int(total),
+        "items": [
+            {
+                "id": r.id,
+                "created_at": _serialize_dt(r.created_at),
+                "correlation_id": r.correlation_id,
+                "actor": r.actor,
+                "event_type": r.event_type,
+                "entity_type": r.entity_type,
+                "entity_id": r.entity_id,
+                "severity": r.severity,
+                "message": r.message,
+                "details": r.details,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/audit/export")
+def export_audit_csv(
+    db: DbSession,
+    q: str | None = None,
+    severity: str | None = None,
+    actor: str | None = None,
+    event_type: str | None = None,
+) -> StreamingResponse:
+    rows = db.scalars(_audit_query(q, severity, actor, event_type).limit(5000)).all()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "id",
+            "created_at",
+            "correlation_id",
+            "actor",
+            "event_type",
+            "entity_type",
+            "entity_id",
+            "severity",
+            "message",
+        ]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                r.id,
+                _serialize_dt(r.created_at),
+                r.correlation_id,
+                r.actor,
+                r.event_type,
+                r.entity_type,
+                r.entity_id,
+                r.severity,
+                r.message,
+            ]
+        )
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="kubespot_audit.csv"'},
+    )
+
+
+@router.get("/policies")
+def list_policies(db: DbSession) -> dict[str, Any]:
+    rows = db.scalars(select(Policy).order_by(Policy.category, Policy.slug)).all()
+    return {
+        "policies": [
+            {
+                "id": r.id,
+                "slug": r.slug,
+                "title": r.title,
+                "category": r.category,
+                "file_path": r.file_path,
+                "content_hash": r.content_hash,
+                "content": r.content,
+                "meta": r.meta,
+                "updated_at": _serialize_dt(r.updated_at),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.post("/assistant/query")
+def query_assistant(payload: AssistantQueryIn) -> dict[str, Any]:
+    ok, status, body = request_json(
+        "POST",
+        settings.agent_url.rstrip("/") + "/ask",
+        json_body=payload.model_dump(),
+        timeout=30.0,
+        retries=0,
+    )
+    if ok and isinstance(body, dict):
+        return body
+
+    # Fall back directly to RAG service if ADK agent is down
+    ok_rag, status_rag, body_rag = request_json(
+        "POST",
+        settings.rag_url.rstrip("/") + "/answer",
+        json_body={"question": payload.question, "backend": payload.backend},
+        timeout=30.0,
+        retries=0,
+    )
+    if ok_rag and isinstance(body_rag, dict):
+        return body_rag
+
+    raise HTTPException(
+        status_code=503,
+        detail=error_payload(
+            "assistant_unavailable",
+            "Both ADK Agent and RAG Policy Engine are unreachable",
+            {"agent_status": status, "rag_status": status_rag},
+        ),
+    )
+
+
+@router.get("/evaluation-runs")
+def list_evaluation_runs(
+    db: DbSession,
+    scenario: str | None = None,
+) -> dict[str, Any]:
+    stmt = select(EvaluationRun).order_by(desc(EvaluationRun.started_at))
+    if scenario:
+        stmt = stmt.where(EvaluationRun.scenario_name == scenario)
+    rows = db.scalars(stmt).all()
+    return {
+        "runs": [
+            {
+                "run_id": r.run_id,
+                "scenario_name": r.scenario_name,
+                "scheduler_type": r.scheduler_type,
+                "repeat_index": r.repeat_index,
+                "started_at": _serialize_dt(r.started_at),
+                "finished_at": _serialize_dt(r.finished_at),
+                "cpu_util_avg_pct": r.cpu_util_avg_pct,
+                "mem_util_avg_pct": r.mem_util_avg_pct,
+                "idle_capacity_used_pct": r.idle_capacity_used_pct,
+                "deadline_miss_rate": r.deadline_miss_rate,
+                "prod_scheduling_latency_ms": r.prod_scheduling_latency_ms,
+                "reclamation_time_ms": r.reclamation_time_ms,
+                "forecast_cpu_mae": r.forecast_cpu_mae,
+                "forecast_cpu_rmse": r.forecast_cpu_rmse,
+                "forecast_mem_mae": r.forecast_mem_mae,
+                "forecast_mem_rmse": r.forecast_mem_rmse,
+                "raw_metrics": r.raw_metrics,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/health")
+def aggregated_health(db: DbSession) -> dict[str, Any]:
+    db_ok, db_detail = check_db_ready()
+    probes = {
+        "monitoring": settings.monitoring_url.rstrip("/") + "/healthz",
+        "ml": settings.ml_service_url.rstrip("/").removesuffix("/predict") + "/healthz",
+        "rag": settings.rag_url.rstrip("/") + "/healthz",
+        "safety": settings.safety_url.rstrip("/") + "/healthz",
+        "agent": settings.agent_url.rstrip("/") + "/healthz",
+        "node_lab": settings.lab_url.rstrip("/") + "/health",
+    }
+    services: dict[str, Any] = {
+        "backend": {"ok": True, "url": settings.backend_url},
+        "postgres": {"ok": db_ok, **db_detail},
+    }
+    for name, url in probes.items():
+        ok, code, _ = request_json("GET", url, timeout=1.5, retries=0)
+        services[name] = {"ok": ok, "status_code": code, "url": url}
+
+    node_count = int(db.scalar(select(func.count(Node.name))) or 0)
+    ready_nodes = int(
+        db.scalar(select(func.count(Node.name)).where(Node.ready.is_(True))) or 0
+    )
+    pod_count = int(db.scalar(select(func.count(Workload.id))) or 0)
+    return {
+        "cluster": {
+            "name": settings.cluster_name,
+            "nodes": node_count,
+            "ready_nodes": ready_nodes,
+            "pods": pod_count,
+        },
+        "services": services,
+    }
+
+
+@router.get("/stream")
+async def stream_events() -> StreamingResponse:
+    return StreamingResponse(
+        broker.subscribe(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

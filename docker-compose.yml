@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: kubespot-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kubespot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kubespot_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-kubespot}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - kubespot_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kubespot} -d ${POSTGRES_DB:-kubespot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: kubespot-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KUBESPOT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kubespot}:${POSTGRES_PASSWORD:-kubespot_dev_password}@postgres:5432/${POSTGRES_DB:-kubespot}
+      KUBESPOT_INTERNAL_TOKEN: ${KUBESPOT_INTERNAL_TOKEN:-kubespot-internal-dev-token}
+      KUBESPOT_LOG_LEVEL: ${KUBESPOT_LOG_LEVEL:-INFO}
+      KUBESPOT_ML_SERVICE_URL: http://ml-service:8000
+      KUBESPOT_MONITORING_URL: http://monitoring:8001
+      KUBESPOT_RAG_URL: http://rag-engine:8002
+      KUBESPOT_SAFETY_URL: http://safety-engine:8003
+      KUBESPOT_AGENT_URL: http://adk-agent:8004
+      KUBESPOT_LAB_URL: http://node-lab:8100
+    ports:
+      - "${KUBESPOT_BACKEND_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/readyz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  kubespot_pgdata:
