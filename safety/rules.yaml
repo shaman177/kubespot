@@ -1,0 +1,36 @@
+version: "1.0.0"
+
+protected_namespaces:
+  - kube-system
+  - kubespot
+  - monitoring
+  - local-path-storage
+
+protected_node_roles:
+  - control-plane
+
+reservations:
+  min_cpu_reserve_pct: 10.0
+  min_memory_reserve_pct: 10.0
+  max_current_cpu_pct: 92.0
+  max_current_memory_pct: 92.0
+
+deadlines:
+  min_deadline_buffer_seconds: 120
+
+reclamation:
+  require_interruptible: true
+  disallow_critical_class: true
+  max_evictions_per_window: 3
+  window_seconds: 300
+  max_victims_per_action: 4
+
+namespaces:
+  denied_for_batch:
+    - kube-system
+    - monitoring
+  denied_for_reclaim:
+    - kube-system
+    - kubespot
+    - monitoring
+    - local-path-storage

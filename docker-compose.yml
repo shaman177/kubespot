@@ -83,5 +83,25 @@ services:
       timeout: 5s
       retries: 5
 
+  safety-engine:
+    build:
+      context: .
+      dockerfile: services/safety/Dockerfile
+    container_name: kubespot-safety
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      KUBESPOT_BACKEND_URL: http://backend:8080
+      KUBESPOT_INTERNAL_TOKEN: ${KUBESPOT_INTERNAL_TOKEN:-kubespot-internal-dev-token}
+      KUBESPOT_LOG_LEVEL: ${KUBESPOT_LOG_LEVEL:-INFO}
+    ports:
+      - "${KUBESPOT_SAFETY_PORT:-8003}:8003"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   kubespot_pgdata:
