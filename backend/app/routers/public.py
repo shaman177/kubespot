@@ -24,6 +24,7 @@ from backend.app.models import (
     MetricSample,
     Node,
     Policy,
+    PolicyChunk,
     Workload,
 )
 from backend.app.schemas import AssistantQueryIn
@@ -529,6 +530,62 @@ def list_policies(db: DbSession) -> dict[str, Any]:
                 "updated_at": _serialize_dt(r.updated_at),
             }
             for r in rows
+        ]
+    }
+
+
+@router.post("/policies/search")
+def search_policy_chunks(payload: dict[str, Any], db: DbSession) -> dict[str, Any]:
+    """Vector similarity search over policy_chunks (pgvector on PostgreSQL, cosine fallback on SQLite)."""
+    query_vec = [float(x) for x in (payload.get("embedding") or [])]
+    top_k = max(1, min(20, int(payload.get("top_k") or 4)))
+    if not query_vec:
+        return {"chunks": []}
+
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        dist_expr = PolicyChunk.embedding.cosine_distance(query_vec).label("distance")
+        rows = db.execute(
+            select(PolicyChunk, dist_expr).order_by(dist_expr).limit(top_k)
+        ).all()
+        return {
+            "chunks": [
+                {
+                    "doc_id": ch.doc_id,
+                    "source": ch.source,
+                    "kind": ch.kind,
+                    "content": ch.content,
+                    "meta": ch.meta,
+                    "distance": round(float(dist), 4),
+                }
+                for ch, dist in rows
+            ]
+        }
+
+    # Pure-Python cosine distance fallback for SQLite unit tests
+    all_chunks = db.scalars(select(PolicyChunk)).all()
+    scored: list[tuple[float, PolicyChunk]] = []
+    q_norm = math.sqrt(sum(x * x for x in query_vec)) or 1.0
+    for ch in all_chunks:
+        vec = [float(x) for x in (ch.embedding or [])]
+        if len(vec) != len(query_vec):
+            continue
+        v_norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+        dot = sum(a * b for a, b in zip(query_vec, vec, strict=True))
+        cos_sim = dot / (q_norm * v_norm)
+        scored.append((max(0.0, 1.0 - cos_sim), ch))
+    scored.sort(key=lambda item: item[0])
+    return {
+        "chunks": [
+            {
+                "doc_id": ch.doc_id,
+                "source": ch.source,
+                "kind": ch.kind,
+                "content": ch.content,
+                "meta": ch.meta,
+                "distance": round(float(dist), 4),
+            }
+            for dist, ch in scored[:top_k]
         ]
     }
 

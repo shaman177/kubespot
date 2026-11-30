@@ -103,5 +103,61 @@ services:
       timeout: 5s
       retries: 5
 
+  rag-engine:
+    build:
+      context: .
+      dockerfile: services/rag/Dockerfile
+    container_name: kubespot-rag
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      KUBESPOT_BACKEND_URL: http://backend:8080
+      KUBESPOT_INTERNAL_TOKEN: ${KUBESPOT_INTERNAL_TOKEN:-kubespot-internal-dev-token}
+      KUBESPOT_VECTOR_STORE: ${KUBESPOT_VECTOR_STORE:-pgvector}
+      KUBESPOT_RAG_MAX_DISTANCE: ${KUBESPOT_RAG_MAX_DISTANCE:-0.72}
+      KUBESPOT_OLLAMA_URL: ${KUBESPOT_OLLAMA_URL:-http://host.docker.internal:11434}
+      KUBESPOT_OLLAMA_MODEL: ${KUBESPOT_OLLAMA_MODEL:-qwen3:8b}
+      KUBESPOT_GEMINI_MODEL: ${KUBESPOT_GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      KUBESPOT_LOG_LEVEL: ${KUBESPOT_LOG_LEVEL:-INFO}
+    ports:
+      - "${KUBESPOT_RAG_PORT:-8002}:8002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  adk-agent:
+    build:
+      context: .
+      dockerfile: services/agent/Dockerfile
+    container_name: kubespot-agent
+    depends_on:
+      backend:
+        condition: service_healthy
+      rag-engine:
+        condition: service_healthy
+      safety-engine:
+        condition: service_healthy
+    environment:
+      KUBESPOT_BACKEND_URL: http://backend:8080
+      KUBESPOT_RAG_URL: http://rag-engine:8002
+      KUBESPOT_SAFETY_URL: http://safety-engine:8003
+      KUBESPOT_INTERNAL_TOKEN: ${KUBESPOT_INTERNAL_TOKEN:-kubespot-internal-dev-token}
+      KUBESPOT_OLLAMA_URL: ${KUBESPOT_OLLAMA_URL:-http://host.docker.internal:11434}
+      KUBESPOT_OLLAMA_MODEL: ${KUBESPOT_OLLAMA_MODEL:-qwen3:8b}
+      KUBESPOT_GEMINI_MODEL: ${KUBESPOT_GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      KUBESPOT_LOG_LEVEL: ${KUBESPOT_LOG_LEVEL:-INFO}
+    ports:
+      - "${KUBESPOT_AGENT_PORT:-8004}:8004"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   kubespot_pgdata:

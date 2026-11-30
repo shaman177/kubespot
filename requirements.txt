@@ -2,7 +2,8 @@
 alembic>=1.13,<2
 chromadb==1.5.9
 fastapi==0.163.1
-google-genai==3.5.0
+google-adk>=2.0,<3
+google-genai>=2.0,<4
 httpx>=0.28,<1
 joblib>=1.4,<2
 kubernetes==37.0.2
