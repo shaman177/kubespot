@@ -1,0 +1,1 @@
+"""KubeSpot ML Forecasting Service."""

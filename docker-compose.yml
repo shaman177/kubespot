@@ -42,5 +42,46 @@ services:
       timeout: 5s
       retries: 5
 
+  ml-service:
+    build:
+      context: .
+      dockerfile: services/ml/Dockerfile
+    container_name: kubespot-ml
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      KUBESPOT_BACKEND_URL: http://backend:8080
+      KUBESPOT_INTERNAL_TOKEN: ${KUBESPOT_INTERNAL_TOKEN:-kubespot-internal-dev-token}
+      KUBESPOT_LOG_LEVEL: ${KUBESPOT_LOG_LEVEL:-INFO}
+    ports:
+      - "${KUBESPOT_ML_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  monitoring:
+    build:
+      context: .
+      dockerfile: services/monitoring/Dockerfile
+    container_name: kubespot-monitoring
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      KUBESPOT_BACKEND_URL: http://backend:8080
+      KUBESPOT_INTERNAL_TOKEN: ${KUBESPOT_INTERNAL_TOKEN:-kubespot-internal-dev-token}
+      KUBESPOT_PROMETHEUS_URL: ${KUBESPOT_PROMETHEUS_URL:-http://host.docker.internal:9090/api/v1/query}
+      KUBESPOT_LOG_LEVEL: ${KUBESPOT_LOG_LEVEL:-INFO}
+    ports:
+      - "${KUBESPOT_MONITORING_PORT:-8001}:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   kubespot_pgdata:

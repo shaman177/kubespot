@@ -1,9 +1,9 @@
 {
-  "model_version": "xgboost-v1",
-  "trained_at": "2026-11-18T05:26:57.634181+00:00",
+  "model_version": "xgboost-v2",
+  "trained_at": "2026-11-30T17:51:27.373783+00:00",
   "dataset": "synthetic",
+  "source": "synthetic",
   "rows": 6000,
-  "seed": 42,
   "features": [
     "cpu_now",
     "cpu_1m_ago",
@@ -12,7 +12,39 @@
     "ram_avail_mb",
     "pod_count"
   ],
-  "target": "future_cpu_5m",
+  "memory_features": [
+    "memory_now_pct",
+    "memory_5m_avg_pct",
+    "cpu_now",
+    "pod_count"
+  ],
+  "target": "future_cpu_5m,future_memory_5m",
   "rmse_cpu_percent": 2.3312,
-  "r2": 0.990768
+  "r2": 0.990768,
+  "held_out": {
+    "cpu": {
+      "xgboost": {
+        "mae": 1.83,
+        "rmse": 2.3312,
+        "r2": 0.990768
+      },
+      "baseline": {
+        "mae": 5.9163,
+        "rmse": 7.578,
+        "r2": 0.902449
+      }
+    },
+    "memory": {
+      "xgboost": {
+        "mae": 1.1299,
+        "rmse": 1.4453,
+        "r2": 0.99109
+      },
+      "baseline": {
+        "mae": 1.6713,
+        "rmse": 2.0507,
+        "r2": 0.982063
+      }
+    }
+  }
 }
