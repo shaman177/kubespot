@@ -159,5 +159,29 @@ services:
       timeout: 5s
       retries: 5
 
+  node-lab:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    container_name: kubespot-node-lab
+    command: ["uvicorn", "node_service:app", "--host", "0.0.0.0", "--port", "8100"]
+    environment:
+      KUBESOPT_ML_SERVICE_URL: http://ml-service:8000/predict
+      KUBESPOT_ML_SERVICE_URL: http://ml-service:8000
+      KUBESOPT_LAB_PORT: "8100"
+    ports:
+      - "${KUBESPOT_LAB_PORT:-8100}:8100"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: kubespot-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${KUBESPOT_FRONTEND_PORT:-5173}:5173"
+
 volumes:
   kubespot_pgdata:

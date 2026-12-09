@@ -19,3 +19,7 @@ prediction_checks.jsonl
 # Node Lab capacity state + run.ps1 process/log files
 lab_state.json
 .run/
+
+# Frontend build / dependencies
+node_modules/
+frontend/dist/
