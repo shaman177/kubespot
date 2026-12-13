@@ -37,6 +37,8 @@ spec:
               value: http://kubespot-ml:8000
             - name: KUBESPOT_BACKEND_URL
               value: http://localhost:8080
+            - name: KUBESPOT_CONTROLLER_URL
+              value: http://kubespot-controller:8090
           readinessProbe:
             httpGet:
               path: /readyz

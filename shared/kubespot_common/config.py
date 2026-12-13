@@ -188,6 +188,30 @@ class KubeSpotSettings:
     controller_port: int = field(
         default_factory=lambda: _port("KUBESPOT_CONTROLLER_PORT", 8090)
     )
+    controller_url: str = field(
+        default_factory=lambda: _env("KUBESPOT_CONTROLLER_URL", "http://localhost:8090")
+    )
+    weight_priority: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_WEIGHT_PRIORITY", "0.30"))
+    )
+    weight_deadline: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_WEIGHT_DEADLINE", "0.20"))
+    )
+    weight_fairness: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_WEIGHT_FAIRNESS", "0.15"))
+    )
+    weight_efficiency: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_WEIGHT_EFFICIENCY", "0.25"))
+    )
+    weight_interruption: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_WEIGHT_INTERRUPTION", "0.10"))
+    )
+    reclaim_poll_seconds: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_RECLAIM_POLL_SECONDS", "5.0"))
+    )
+    reclaim_verify_timeout_seconds: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_RECLAIM_VERIFY_TIMEOUT_SECONDS", "45.0"))
+    )
     cluster_context: str = field(
         default_factory=lambda: _env("KUBESPOT_CLUSTER_CONTEXT", "kind-kubespot-cluster")
     )

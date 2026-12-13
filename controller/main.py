@@ -1,28 +1,55 @@
-"""KubeSpot controller entrypoint (health server + scheduling/reclamation loop)."""
+"""KubeSpot controller entrypoint (health server + Python scheduling loop)."""
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from kubernetes import client, config
+
+from controller.scheduler import ControllerStats, KubeSpotScheduler
 from kubespot_common.config import settings
 from kubespot_common.observability import configure_logging
 
 LOG = configure_logging("controller", settings.log_level)
+_STATS = ControllerStats()
 
 
 class _OpsHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.path in ("/healthz", "/readyz"):
-            body = b'{"status":"ok","service":"controller","version":"1.0.0"}'
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "service": "controller",
+                    "version": "1.0.0",
+                    "scheduler_name": settings.scheduler_name,
+                    "decisions_total": _STATS.decisions_total,
+                    "scheduled_total": _STATS.scheduled_total,
+                    "last_sync_ts": _STATS.last_sync_ts,
+                }
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(body)
             return
         if self.path == "/metrics":
-            body = b"# TYPE kubespot_controller_up gauge\nkubespot_controller_up 1\n"
+            lines = [
+                "# TYPE kubespot_controller_up gauge",
+                "kubespot_controller_up 1",
+                "# TYPE kubespot_controller_decisions_total counter",
+                f"kubespot_controller_decisions_total {_STATS.decisions_total}",
+                "# TYPE kubespot_controller_scheduled_total counter",
+                f"kubespot_controller_scheduled_total {_STATS.scheduled_total}",
+                "# TYPE kubespot_controller_bind_retries_total counter",
+                f"kubespot_controller_bind_retries_total {_STATS.bind_retries_total}",
+                "# TYPE kubespot_controller_unschedulable_total counter",
+                f"kubespot_controller_unschedulable_total {_STATS.unschedulable_total}",
+            ]
+            body = ("\n".join(lines) + "\n").encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
@@ -42,17 +69,32 @@ def start_ops_server(port: int) -> HTTPServer:
     return server
 
 
+def _load_kube_client() -> client.CoreV1Api:
+    try:
+        config.load_incluster_config()
+    except config.ConfigException:
+        config.load_kube_config()
+    return client.CoreV1Api()
+
+
 def main() -> None:
     start_ops_server(settings.controller_port)
+    core_v1 = _load_kube_client()
+    scheduler = KubeSpotScheduler(core_v1=core_v1, cfg=settings, stats=_STATS)
     LOG.info(
         "KubeSpot controller ready (schedulerName=%s, backend=%s, ml=%s)",
         settings.scheduler_name,
         settings.backend_url,
         settings.ml_service_url,
     )
+    poll_interval = 2.0
     try:
         while True:
-            time.sleep(5)
+            try:
+                scheduler.run_once()
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("Controller loop iteration error: %s", exc)
+            time.sleep(poll_interval)
     except KeyboardInterrupt:
         LOG.info("Controller shutting down.")
 

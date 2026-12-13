@@ -12,7 +12,7 @@ spec:
       labels:
         app: ml-demo
     spec:
-      schedulerName: kubesopt-scheduler
+      schedulerName: kubespot-scheduler
       containers:
       - name: nginx
         image: nginx:alpine

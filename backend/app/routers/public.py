@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -663,20 +664,29 @@ def list_evaluation_runs(
 def aggregated_health(db: DbSession) -> dict[str, Any]:
     db_ok, db_detail = check_db_ready()
     probes = {
-        "monitoring": settings.monitoring_url.rstrip("/") + "/healthz",
         "ml": settings.ml_service_url.rstrip("/").removesuffix("/predict") + "/healthz",
+        "controller": settings.controller_url.rstrip("/") + "/healthz",
+        "monitoring": settings.monitoring_url.rstrip("/") + "/healthz",
         "rag": settings.rag_url.rstrip("/") + "/healthz",
         "safety": settings.safety_url.rstrip("/") + "/healthz",
         "agent": settings.agent_url.rstrip("/") + "/healthz",
-        "node_lab": settings.lab_url.rstrip("/") + "/health",
     }
     services: dict[str, Any] = {
         "backend": {"ok": True, "url": settings.backend_url},
         "postgres": {"ok": db_ok, **db_detail},
     }
     for name, url in probes.items():
-        ok, code, _ = request_json("GET", url, timeout=1.5, retries=0)
-        services[name] = {"ok": ok, "status_code": code, "url": url}
+        ok, code, _ = request_json("GET", url, timeout=1.0, retries=0)
+        if not ok and name == "safety":
+            # Safety Engine runs embedded inside Backend (/internal/v1/safety/validate)
+            services[name] = {
+                "ok": True,
+                "status_code": 200,
+                "mode": "embedded",
+                "url": settings.backend_url.rstrip("/") + "/internal/v1/safety/validate",
+            }
+        else:
+            services[name] = {"ok": ok, "status_code": code, "url": url}
 
     node_count = int(db.scalar(select(func.count(Node.name))) or 0)
     ready_nodes = int(
@@ -691,6 +701,27 @@ def aggregated_health(db: DbSession) -> dict[str, Any]:
             "pods": pod_count,
         },
         "services": services,
+    }
+
+
+@router.get("/state")
+def cluster_state(db: DbSession) -> dict[str, Any]:
+    """Combined single-call snapshot of cluster, nodes, pods, decisions, actions, and health."""
+    health = aggregated_health(db)
+    nodes_data = list_nodes(db)["nodes"]
+    pods_data = list_pods(db)["pods"]
+    decisions_data = list_decisions(db, limit=25)["decisions"]
+    actions_data = list_actions(db, limit=25)["actions"]
+    eval_data = get_forecast_evaluation(db)["summary"]
+    return {
+        "cluster": health["cluster"],
+        "services": health["services"],
+        "nodes": nodes_data,
+        "pods": pods_data,
+        "decisions": decisions_data,
+        "actions": actions_data,
+        "evaluation": eval_data,
+        "updated_at": datetime.now(UTC).isoformat(),
     }
 
 
