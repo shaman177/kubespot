@@ -61,10 +61,11 @@ Use spacing only from the scale (4, 8, 12, 16, 24, 32). Do not invent new colour
 - **Numbers use `font-variant-numeric: tabular-nums`** so columns line up. IDs, pod names, node names and metric values in the mono font.
 - Line height 1.4 to 1.5. Left-aligned text; numeric columns right-aligned.
 
-## Layout
-- Left sidebar (220px, collapsible) with page links and a small cluster status at the bottom; slim top bar with page title, cluster name, last-updated time and a refresh/live indicator.
-- Content max width 1440px. 12-column grid, gap 16px. Primary target 1280 to 1920px wide; below 1024px stack panels vertically and let tables scroll horizontally.
-- Every page: title and one-line description, optional filter bar, then panels. Keep the most important panel top-left.
+## Layout (single page)
+- The app is **one page, no router, no sidebar**. Slim top bar (product name, cluster name, module health dots, Live indicator with last-updated time), then stacked sections in this order: demo strip, nodes and forecast, decisions and reclamation, assistant, comparison, audit tail.
+- Content max width 1440px, 12-column grid, gap 16px. Two panels per row from 1024px up; stack below 1024px and let tables scroll horizontally. Primary target 1280 to 1920px.
+- Each section has a small title and one-line description. Put the most important panel top-left. Details open in a right-side drawer, not a new page.
+- The demo strip is the only prominent element: a 4-step stepper, one primary "Run demo" button, a secondary "Reset", and one plain sentence describing the current step.
 
 ## Components
 - **Tables:** sticky header, hover row, sortable columns where useful, monospace for identifiers, truncate with tooltip, relative time with absolute time in tooltip ("4 s ago").
