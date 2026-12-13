@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from backend.app import db as backend_db
 from backend.app.db import get_db
 from backend.app.models import (
     Action,
@@ -42,8 +44,20 @@ from backend.app.schemas import (
 from backend.app.sse import broker
 from kubespot_common.config import settings
 from kubespot_common.observability import error_payload
+from services.safety.engine import DatabaseEvictionRateStore, SafetyEngine
 
 DbSession = Annotated[Session, Depends(get_db)]
+
+_db_safety_engine: SafetyEngine | None = None
+
+
+def get_db_safety_engine() -> SafetyEngine:
+    global _db_safety_engine
+    if _db_safety_engine is None:
+        _db_safety_engine = SafetyEngine(
+            eviction_store=DatabaseEvictionRateStore(lambda: backend_db.SessionLocal())
+        )
+    return _db_safety_engine
 
 
 def require_internal_token(
@@ -537,3 +551,36 @@ def store_evaluation_run(
     row.raw_metrics = payload.raw_metrics
     db.commit()
     return {"run_id": row.run_id}
+
+
+@router.post("/safety/validate")
+def validate_safety_action(payload: dict[str, Any], db: DbSession) -> dict[str, Any]:
+    eng = get_db_safety_engine()
+    cid = str(payload.get("correlation_id") or uuid.uuid4())
+    action_id = str(payload.get("action_id") or f"act-{uuid.uuid4().hex[:10]}")
+    req = {**payload, "action_id": action_id, "correlation_id": cid}
+    result = eng.validate(req)
+    db.add(
+        AuditLog(
+            correlation_id=cid,
+            actor="safety-engine",
+            event_type=f"safety.{req.get('action_type', 'unknown')}.{result['verdict']}",
+            entity_type="action",
+            entity_id=action_id,
+            severity="ok" if result["verdict"] == "approved" else "warn",
+            message=result["message"],
+            details={
+                "source": req.get("source", "unknown"),
+                "target_node": req.get("target_node"),
+                "reason_code": result["reason_code"],
+            },
+        )
+    )
+    db.commit()
+    return {"action_id": action_id, "correlation_id": cid, **result}
+
+
+@router.post("/safety/evictions/reset")
+def reset_safety_evictions() -> dict[str, Any]:
+    get_db_safety_engine().reset_window()
+    return {"reset": True, "recent_evictions": get_db_safety_engine().recent_evictions()}

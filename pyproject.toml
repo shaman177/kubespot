@@ -2,6 +2,10 @@
 testpaths = ["tests"]
 pythonpath = [".", "shared", "legacy/prototype", "legacy/node-lab"]
 addopts = "-q"
+markers = [
+  "postgres: tests requiring a live PostgreSQL + pgvector instance (compose test profile on :5433)",
+  "e2e: end-to-end tests requiring a live Kind cluster and running stack",
+]
 
 [tool.ruff]
 line-length = 100

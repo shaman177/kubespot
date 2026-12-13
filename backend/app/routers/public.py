@@ -9,7 +9,8 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import desc, func, or_, select
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import cast, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.app.db import check_db_ready, get_db
@@ -544,7 +545,7 @@ def search_policy_chunks(payload: dict[str, Any], db: DbSession) -> dict[str, An
 
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
-        dist_expr = PolicyChunk.embedding.cosine_distance(query_vec).label("distance")
+        dist_expr = cast(PolicyChunk.embedding, Vector(384)).cosine_distance(query_vec).label("distance")
         rows = db.execute(
             select(PolicyChunk, dist_expr).order_by(dist_expr).limit(top_k)
         ).all()
@@ -691,6 +692,14 @@ def aggregated_health(db: DbSession) -> dict[str, Any]:
         },
         "services": services,
     }
+
+
+@router.get("/safety/rules")
+def get_safety_rules() -> dict[str, Any]:
+    from backend.app.routers.internal import get_db_safety_engine
+
+    eng = get_db_safety_engine()
+    return {**eng.rules, "recent_evictions": eng.recent_evictions()}
 
 
 @router.get("/stream")

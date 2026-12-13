@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import yaml
 
@@ -37,31 +38,138 @@ def _parse_deadline(value: Any) -> datetime | None:
         return None
 
 
+class EvictionRateStore(Protocol):
+    """Backing store for sliding-window eviction rate limits."""
+
+    def count_recent(self, window_seconds: float, now: float) -> int: ...
+
+    def record(
+        self,
+        count: int,
+        now: float,
+        *,
+        action_id: str | None = None,
+        workload: str = "",
+        target_node: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None: ...
+
+    def reset(self) -> None: ...
+
+
+class InMemoryEvictionRateStore:
+    """In-memory rate-limit store for isolated unit tests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._eviction_times: list[float] = []
+
+    def count_recent(self, window_seconds: float, now: float) -> int:
+        cutoff = now - window_seconds
+        with self._lock:
+            self._eviction_times = [t for t in self._eviction_times if t >= cutoff]
+            return len(self._eviction_times)
+
+    def record(
+        self,
+        count: int,
+        now: float,
+        *,
+        action_id: str | None = None,
+        workload: str = "",
+        target_node: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._eviction_times.extend([now] * count)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._eviction_times.clear()
+
+
+class DatabaseEvictionRateStore:
+    """PostgreSQL/SQLAlchemy-persisted eviction rate-limit store (survives restarts)."""
+
+    def __init__(self, session_factory: Callable[[], Any]) -> None:
+        self._session_factory = session_factory
+
+    def count_recent(self, window_seconds: float, now: float) -> int:
+        from sqlalchemy import func, select
+
+        from backend.app.models import SafetyEvictionEvent
+
+        cutoff = datetime.fromtimestamp(now - window_seconds, UTC)
+        with self._session_factory() as db:
+            count = db.scalar(
+                select(func.count(SafetyEvictionEvent.id)).where(
+                    SafetyEvictionEvent.created_at >= cutoff
+                )
+            )
+            return int(count or 0)
+
+    def record(
+        self,
+        count: int,
+        now: float,
+        *,
+        action_id: str | None = None,
+        workload: str = "",
+        target_node: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        from backend.app.models import SafetyEvictionEvent
+
+        ts = datetime.fromtimestamp(now, UTC)
+        with self._session_factory() as db:
+            for _ in range(count):
+                db.add(
+                    SafetyEvictionEvent(
+                        created_at=ts,
+                        action_id=action_id,
+                        workload=workload,
+                        target_node=target_node,
+                        correlation_id=correlation_id,
+                    )
+                )
+            db.commit()
+
+    def reset(self) -> None:
+        from sqlalchemy import delete
+
+        from backend.app.models import SafetyEvictionEvent
+
+        with self._session_factory() as db:
+            db.execute(delete(SafetyEvictionEvent))
+            db.commit()
+
+
 class SafetyEngine:
     """Pure deterministic validator backed by versioned YAML rules."""
 
-    def __init__(self, rules_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        rules_path: Path | None = None,
+        eviction_store: EvictionRateStore | None = None,
+    ) -> None:
         self.rules_path = rules_path or settings.safety_rules_path
         self.rules = load_rules(self.rules_path)
         self._lock = threading.Lock()
-        self._eviction_times: list[float] = []
+        self.eviction_store: EvictionRateStore = eviction_store or InMemoryEvictionRateStore()
 
     def reload(self) -> None:
         self.rules = load_rules(self.rules_path)
 
     def reset_window(self) -> None:
         with self._lock:
-            self._eviction_times.clear()
+            self.eviction_store.reset()
 
-    def _prune_evictions(self, now: float) -> None:
-        window = float(self.rules.get("reclamation", {}).get("window_seconds", 300))
-        cutoff = now - window
-        self._eviction_times = [t for t in self._eviction_times if t >= cutoff]
+    def _window_seconds(self) -> float:
+        return float((self.rules.get("reclamation") or {}).get("window_seconds", 300))
 
     def recent_evictions(self) -> int:
         with self._lock:
-            self._prune_evictions(time.time())
-            return len(self._eviction_times)
+            return self.eviction_store.count_recent(self._window_seconds(), time.time())
 
     def validate(self, req: dict[str, Any]) -> dict[str, Any]:
         action_type = str(req.get("action_type", "")).lower()
@@ -197,14 +305,15 @@ class SafetyEngine:
             checks.append({"rule": "victim_eligibility", "passed": True, "detail": "all victims eligible"})
 
             now_ts = time.time()
+            window_s = self._window_seconds()
             with self._lock:
-                self._prune_evictions(now_ts)
-                if len(self._eviction_times) + len(victims) > max_evictions:
+                recent_count = self.eviction_store.count_recent(window_s, now_ts)
+                if recent_count + len(victims) > max_evictions:
                     checks.append(
                         {
                             "rule": "max_evictions_per_window",
                             "passed": False,
-                            "detail": f"{len(self._eviction_times)}+{len(victims)} > {max_evictions}",
+                            "detail": f"{recent_count}+{len(victims)} > {max_evictions}",
                         }
                     )
                     return reject(
@@ -212,7 +321,18 @@ class SafetyEngine:
                         f"Evicting {len(victims)} pod(s) would exceed max {max_evictions} evictions per window",
                     )
                 if not context.get("dry_run", False):
-                    self._eviction_times.extend([now_ts] * len(victims))
+                    victim_names = ",".join(
+                        f"{v.get('namespace', 'default')}/{v.get('name', 'unknown')}"
+                        for v in victims
+                    )[:250]
+                    self.eviction_store.record(
+                        len(victims),
+                        now_ts,
+                        action_id=req.get("action_id"),
+                        workload=victim_names,
+                        target_node=str(target_node) if target_node else None,
+                        correlation_id=req.get("correlation_id"),
+                    )
             checks.append({"rule": "max_evictions_per_window", "passed": True, "detail": f"within {max_evictions} limit"})
 
         return {

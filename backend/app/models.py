@@ -254,3 +254,14 @@ class ClusterEvent(Base):
     reason: Mapped[str] = mapped_column(String(128), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[str] = mapped_column(String(64), default="kubernetes", nullable=False)
+
+
+class SafetyEvictionEvent(Base):
+    __tablename__ = "safety_eviction_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+    action_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workload: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    target_node: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

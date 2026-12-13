@@ -184,5 +184,23 @@ services:
     ports:
       - "${KUBESPOT_FRONTEND_PORT:-5173}:5173"
 
+  postgres-test:
+    profiles: ["test"]
+    image: pgvector/pgvector:pg16
+    container_name: kubespot-postgres-test
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kubespot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kubespot_dev_password}
+      POSTGRES_DB: ${POSTGRES_TEST_DB:-kubespot_test}
+    ports:
+      - "${KUBESPOT_TEST_POSTGRES_PORT:-5433}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kubespot} -d ${POSTGRES_TEST_DB:-kubespot_test}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
 volumes:
   kubespot_pgdata:

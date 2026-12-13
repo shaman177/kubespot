@@ -175,3 +175,25 @@ def test_safety_http_endpoint(monkeypatch):
     assert resp.status_code == 200
     assert resp.json()["verdict"] == "rejected"
     assert resp.json()["reason_code"] == "namespace_disallowed"
+
+
+def test_safety_rate_limit_persists_across_engine_restart(tmp_path):
+    from backend.app import db as backend_db
+    from services.safety.engine import DatabaseEvictionRateStore
+
+    backend_db.configure_database(f"sqlite:///{tmp_path / 'safety_persist.db'}")
+    backend_db.init_db()
+
+    victim = {"namespace": "default", "name": "b1", "workload_class": "batch", "interruptible": True}
+    eng1 = SafetyEngine(eviction_store=DatabaseEvictionRateStore(lambda: backend_db.SessionLocal()))
+    eng1.reset_window()
+    assert eng1.validate({"action_type": "reclaim", "victims": [victim, victim]})["verdict"] == "approved"
+    assert eng1.validate({"action_type": "reclaim", "victims": [victim]})["verdict"] == "approved"
+    assert eng1.recent_evictions() == 3
+
+    # Simulate process restart with a brand-new SafetyEngine instance
+    eng2 = SafetyEngine(eviction_store=DatabaseEvictionRateStore(lambda: backend_db.SessionLocal()))
+    assert eng2.recent_evictions() == 3
+    blocked = eng2.validate({"action_type": "reclaim", "victims": [victim]})
+    assert blocked["verdict"] == "rejected"
+    assert blocked["reason_code"] == "eviction_rate_limit_exceeded"
