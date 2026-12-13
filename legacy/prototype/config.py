@@ -16,7 +16,7 @@ try:  # python-dotenv is optional at runtime; env vars still work without it.
 except ImportError:  # pragma: no cover - exercised only in minimal installs
     load_dotenv = None  # type: ignore[assignment]
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 if load_dotenv is not None:
     load_dotenv(ROOT / ".env")
 

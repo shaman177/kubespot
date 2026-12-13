@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if load_dotenv is not None:
     load_dotenv(ROOT / ".env")
 
+_LOG = logging.getLogger("kubespot.config")
+
 
 def _env(name: str, default: str, legacy_name: str | None = None) -> str:
     val = os.getenv(name)
@@ -23,6 +27,9 @@ def _env(name: str, default: str, legacy_name: str | None = None) -> str:
     if legacy_name:
         legacy_val = os.getenv(legacy_name)
         if legacy_val not in (None, ""):
+            msg = f"Deprecated env var {legacy_name} used; switch to {name}."
+            warnings.warn(msg, DeprecationWarning, stacklevel=2)
+            _LOG.warning(msg)
             return legacy_val
     return default
 

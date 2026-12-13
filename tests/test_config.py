@@ -1,4 +1,7 @@
+import warnings
+
 from config import ROOT, Settings
+from kubespot_common.config import KubeSpotSettings
 
 
 def test_env_override(monkeypatch):
@@ -28,3 +31,13 @@ def test_http_timeout_override(monkeypatch):
     assert Settings().http_timeout == 2.5
     monkeypatch.delenv("KUBESOPT_HTTP_TIMEOUT")
     assert Settings().http_timeout == 10.0
+
+
+def test_kubespot_settings_accepts_legacy_env_with_warning(monkeypatch):
+    monkeypatch.delenv("KUBESPOT_HTTP_TIMEOUT", raising=False)
+    monkeypatch.setenv("KUBESOPT_HTTP_TIMEOUT", "7.5")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cfg = KubeSpotSettings()
+    assert cfg.http_timeout == 7.5
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)

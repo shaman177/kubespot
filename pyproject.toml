@@ -1,16 +1,32 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = [".", "shared"]
+pythonpath = [".", "shared", "legacy/prototype", "legacy/node-lab"]
 addopts = "-q"
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-exclude = ["venv", "chroma_db", "__pycache__", "frontend", "scheduler-go", "backend/alembic/versions"]
+exclude = ["venv", "chroma_db", "__pycache__", "frontend", "scheduler-go", "backend/alembic/versions", "legacy"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["backend", "kubespot_common", "services"]
+known-first-party = [
+  "accuracy_tracker",
+  "backend",
+  "cluster_sync",
+  "config",
+  "controller",
+  "kubespot_common",
+  "ml_service",
+  "node_service",
+  "placement",
+  "rag_engine",
+  "scheduler",
+  "scoring",
+  "services",
+  "simulation",
+  "telemetry",
+]
