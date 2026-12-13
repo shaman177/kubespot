@@ -9,12 +9,12 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI, Request, Response
 
 correlation_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
     "correlation_id", default=""
@@ -84,6 +84,9 @@ def install_service_basics(
     readiness_check: Callable[[], tuple[bool, dict[str, Any]]] | None = None,
 ) -> None:
     """Attach correlation middleware, uniform error handlers, /healthz, /readyz, /metrics."""
+    from fastapi import HTTPException
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse, PlainTextResponse
 
     @app.middleware("http")
     async def correlation_and_metrics(request: Request, call_next: Any) -> Response:

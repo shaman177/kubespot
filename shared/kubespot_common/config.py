@@ -46,6 +46,13 @@ def _bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _port(name: str, default: int, legacy_name: str | None = None) -> int:
+    raw = _env(name, str(default), legacy_name=legacy_name).strip()
+    if raw.startswith(("tcp://", "udp://")):
+        return default
+    return int(raw)
+
+
 @dataclass(frozen=True)
 class KubeSpotSettings:
     root: Path = field(default=ROOT)
@@ -71,7 +78,7 @@ class KubeSpotSettings:
         default_factory=lambda: _env("KUBESPOT_BACKEND_URL", "http://localhost:8080")
     )
     backend_port: int = field(
-        default_factory=lambda: int(_env("KUBESPOT_BACKEND_PORT", "8080"))
+        default_factory=lambda: _port("KUBESPOT_BACKEND_PORT", 8080)
     )
     ml_service_url: str = field(
         default_factory=lambda: _env(
@@ -80,28 +87,28 @@ class KubeSpotSettings:
             legacy_name="KUBESOPT_ML_SERVICE_URL",
         )
     )
-    ml_port: int = field(default_factory=lambda: int(_env("KUBESPOT_ML_PORT", "8000")))
+    ml_port: int = field(default_factory=lambda: _port("KUBESPOT_ML_PORT", 8000))
     monitoring_url: str = field(
         default_factory=lambda: _env("KUBESPOT_MONITORING_URL", "http://localhost:8001")
     )
     monitoring_port: int = field(
-        default_factory=lambda: int(_env("KUBESPOT_MONITORING_PORT", "8001"))
+        default_factory=lambda: _port("KUBESPOT_MONITORING_PORT", 8001)
     )
     rag_url: str = field(
         default_factory=lambda: _env("KUBESPOT_RAG_URL", "http://localhost:8002")
     )
-    rag_port: int = field(default_factory=lambda: int(_env("KUBESPOT_RAG_PORT", "8002")))
+    rag_port: int = field(default_factory=lambda: _port("KUBESPOT_RAG_PORT", 8002))
     safety_url: str = field(
         default_factory=lambda: _env("KUBESPOT_SAFETY_URL", "http://localhost:8003")
     )
     safety_port: int = field(
-        default_factory=lambda: int(_env("KUBESPOT_SAFETY_PORT", "8003"))
+        default_factory=lambda: _port("KUBESPOT_SAFETY_PORT", 8003)
     )
     agent_url: str = field(
         default_factory=lambda: _env("KUBESPOT_AGENT_URL", "http://localhost:8004")
     )
     agent_port: int = field(
-        default_factory=lambda: int(_env("KUBESPOT_AGENT_PORT", "8004"))
+        default_factory=lambda: _port("KUBESPOT_AGENT_PORT", 8004)
     )
     lab_url: str = field(
         default_factory=lambda: _env(
@@ -111,8 +118,8 @@ class KubeSpotSettings:
         )
     )
     lab_port: int = field(
-        default_factory=lambda: int(
-            _env("KUBESPOT_LAB_PORT", "8100", legacy_name="KUBESOPT_LAB_PORT")
+        default_factory=lambda: _port(
+            "KUBESPOT_LAB_PORT", 8100, legacy_name="KUBESOPT_LAB_PORT"
         )
     )
 
@@ -124,12 +131,15 @@ class KubeSpotSettings:
         )
     )
     node_exporter_port: int = field(
-        default_factory=lambda: int(
-            _env(
-                "KUBESPOT_NODE_EXPORTER_PORT",
-                "9100",
-                legacy_name="KUBESOPT_NODE_EXPORTER_PORT",
-            )
+        default_factory=lambda: _port(
+            "KUBESPOT_NODE_EXPORTER_PORT",
+            9100,
+            legacy_name="KUBESOPT_NODE_EXPORTER_PORT",
+        )
+    )
+    prometheus_instance_template: str = field(
+        default_factory=lambda: _env(
+            "KUBESPOT_PROMETHEUS_INSTANCE_TEMPLATE", "{ip}:{port}"
         )
     )
     monitoring_poll_seconds: float = field(
@@ -169,7 +179,17 @@ class KubeSpotSettings:
     )
 
     scheduler_name: str = field(
-        default_factory=lambda: _env("KUBESPOT_SCHEDULER_NAME", "kubespot")
+        default_factory=lambda: _env(
+            "KUBESPOT_SCHEDULER_NAME",
+            "kubespot-scheduler",
+            legacy_name="KUBESOPT_SCHEDULER_NAME",
+        )
+    )
+    controller_port: int = field(
+        default_factory=lambda: _port("KUBESPOT_CONTROLLER_PORT", 8090)
+    )
+    cluster_context: str = field(
+        default_factory=lambda: _env("KUBESPOT_CLUSTER_CONTEXT", "kind-kubespot-cluster")
     )
     safety_rules_path: Path = field(
         default_factory=lambda: _path("KUBESPOT_SAFETY_RULES_PATH", "safety/rules.yaml")

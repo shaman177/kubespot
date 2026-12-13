@@ -1,29 +1,34 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: kubesopt-ml
-  namespace: kubesopt
+  name: kubespot-ml
+  namespace: kubespot
   labels:
-    app: kubesopt-ml
+    app: kubespot-ml
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: kubesopt-ml
+      app: kubespot-ml
   template:
     metadata:
       labels:
-        app: kubesopt-ml
+        app: kubespot-ml
     spec:
       containers:
         - name: ml-service
-          image: kubesopt-ml:dev
+          image: kubespot-ml:dev
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+          env:
+            - name: KUBESPOT_BACKEND_URL
+              value: http://kubespot-backend:8080
+            - name: KUBESPOT_INTERNAL_TOKEN
+              value: kubespot-internal-dev-token
           readinessProbe:
             httpGet:
-              path: /health
+              path: /healthz
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -33,16 +38,16 @@ spec:
               memory: "256Mi"
             limits:
               cpu: "500m"
-              memory: "512Mi"
+              memory: "768Mi"
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: kubesopt-ml
-  namespace: kubesopt
+  name: kubespot-ml
+  namespace: kubespot
 spec:
   selector:
-    app: kubesopt-ml
+    app: kubespot-ml
   ports:
     - name: http
       port: 8000

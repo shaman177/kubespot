@@ -41,3 +41,13 @@ def test_kubespot_settings_accepts_legacy_env_with_warning(monkeypatch):
         cfg = KubeSpotSettings()
     assert cfg.http_timeout == 7.5
     assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+
+
+def test_kubespot_settings_ignores_k8s_service_link_port_env(monkeypatch):
+    monkeypatch.setenv("KUBESPOT_BACKEND_PORT", "tcp://10.96.195.118:8080")
+    monkeypatch.setenv("KUBESPOT_ML_PORT", "tcp://10.96.195.119:8000")
+    monkeypatch.setenv("KUBESPOT_CONTROLLER_PORT", "tcp://10.96.195.120:8090")
+    cfg = KubeSpotSettings()
+    assert cfg.backend_port == 8080
+    assert cfg.ml_port == 8000
+    assert cfg.controller_port == 8090

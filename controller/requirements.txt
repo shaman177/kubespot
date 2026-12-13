@@ -1,0 +1,5 @@
+kubernetes==37.0.2
+prometheus-client>=0.20,<1
+python-dotenv>=1.0,<2
+requests>=2.31,<3
+PyYAML>=6.0,<7

@@ -1,34 +1,44 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: kubesopt-scheduler
-  namespace: kubesopt
+  name: kubespot-controller
+  namespace: kubespot
   labels:
-    app: kubesopt-scheduler
+    app: kubespot-controller
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: kubesopt-scheduler
+      app: kubespot-controller
   template:
     metadata:
       labels:
-        app: kubesopt-scheduler
+        app: kubespot-controller
     spec:
-      serviceAccountName: kubesopt-scheduler
+      serviceAccountName: kubespot-controller
       containers:
-        - name: scheduler
-          image: kubesopt-scheduler:dev
+        - name: controller
+          image: kubespot-controller:dev
           imagePullPolicy: IfNotPresent
-          command: ["python", "scheduler.py"]
-          args: ["--log-level", "INFO"]
+          ports:
+            - containerPort: 8090
           env:
-            - name: KUBESOPT_PROMETHEUS_URL
+            - name: KUBESPOT_SCHEDULER_NAME
+              value: kubespot-scheduler
+            - name: KUBESPOT_PROMETHEUS_URL
               value: http://prometheus:9090/api/v1/query
-            - name: KUBESOPT_ML_SERVICE_URL
-              value: http://kubesopt-ml:8000/predict
-            - name: KUBESOPT_LOG_FILE
-              value: /var/log/kubesopt/scheduling_logs.jsonl
+            - name: KUBESPOT_ML_SERVICE_URL
+              value: http://kubespot-ml:8000
+            - name: KUBESPOT_BACKEND_URL
+              value: http://kubespot-backend:8080
+            - name: KUBESPOT_INTERNAL_TOKEN
+              value: kubespot-internal-dev-token
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 10
           resources:
             requests:
               cpu: "50m"
@@ -36,11 +46,16 @@ spec:
             limits:
               cpu: "250m"
               memory: "256Mi"
-          volumeMounts:
-            - name: decisions
-              mountPath: /var/log/kubesopt
-      volumes:
-        - name: decisions
-          hostPath:
-            path: /var/log/kubesopt
-            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubespot-controller
+  namespace: kubespot
+spec:
+  selector:
+    app: kubespot-controller
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090

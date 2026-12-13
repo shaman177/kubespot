@@ -61,9 +61,14 @@ def query_prometheus(promql: str) -> tuple[dict[str, float], str | None]:
 def lookup_node_metric(
     series: dict[str, float], internal_ip: str | None, node_name: str
 ) -> float | None:
-    keys = []
+    keys: list[str] = []
     if internal_ip:
-        keys.extend([f"{internal_ip}:{settings.node_exporter_port}", internal_ip])
+        templated = settings.prometheus_instance_template.format(
+            ip=internal_ip,
+            port=settings.node_exporter_port,
+            node=node_name,
+        )
+        keys.extend([templated, f"{internal_ip}:{settings.node_exporter_port}", internal_ip])
     keys.append(node_name)
     for k in keys:
         if k in series:

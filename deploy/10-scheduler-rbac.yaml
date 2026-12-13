@@ -1,36 +1,36 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: kubesopt-scheduler
-  namespace: kubesopt
+  name: kubespot-controller
+  namespace: kubespot
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubesopt-scheduler
+  name: kubespot-controller
 rules:
   - apiGroups: [""]
-    resources: ["nodes"]
+    resources: ["nodes", "pods", "events"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["pods/binding", "bindings"]
+    resources: ["pods/binding", "bindings", "pods/eviction"]
     verbs: ["create"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubesopt-scheduler
+  name: kubespot-controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kubesopt-scheduler
+  name: kubespot-controller
 subjects:
   - kind: ServiceAccount
-    name: kubesopt-scheduler
-    namespace: kubesopt
+    name: kubespot-controller
+    namespace: kubespot

@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: prometheus-config
-  namespace: kubesopt
+  namespace: kubespot
 data:
   prometheus.yml: |
     global:
@@ -22,12 +22,12 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: prometheus
-  namespace: kubesopt
+  namespace: kubespot
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubesopt-prometheus
+  name: kubespot-prometheus
 rules:
   - apiGroups: [""]
     resources: ["nodes", "nodes/metrics", "services", "endpoints", "pods"]
@@ -36,21 +36,21 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubesopt-prometheus
+  name: kubespot-prometheus
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kubesopt-prometheus
+  name: kubespot-prometheus
 subjects:
   - kind: ServiceAccount
     name: prometheus
-    namespace: kubesopt
+    namespace: kubespot
 ---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: node-exporter
-  namespace: kubesopt
+  namespace: kubespot
   labels:
     app: node-exporter
 spec:
@@ -107,7 +107,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: prometheus
-  namespace: kubesopt
+  namespace: kubespot
   labels:
     app: prometheus
 spec:
@@ -159,7 +159,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: prometheus
-  namespace: kubesopt
+  namespace: kubespot
 spec:
   selector:
     app: prometheus

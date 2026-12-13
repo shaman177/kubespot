@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubespot-backend
+  namespace: kubespot
+  labels:
+    app: kubespot-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubespot-backend
+  template:
+    metadata:
+      labels:
+        app: kubespot-backend
+    spec:
+      serviceAccountName: kubespot-controller
+      containers:
+        - name: backend
+          image: kubespot-backend:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: kubespot-secrets
+                optional: true
+          env:
+            - name: KUBESPOT_DATABASE_URL
+              value: postgresql+psycopg://kubespot:kubespot_dev_password@postgres:5432/kubespot
+            - name: KUBESPOT_INTERNAL_TOKEN
+              value: kubespot-internal-dev-token
+            - name: KUBESPOT_PROMETHEUS_URL
+              value: http://prometheus:9090/api/v1/query
+            - name: KUBESPOT_ML_SERVICE_URL
+              value: http://kubespot-ml:8000
+            - name: KUBESPOT_BACKEND_URL
+              value: http://localhost:8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "768Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubespot-backend
+  namespace: kubespot
+spec:
+  selector:
+    app: kubespot-backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

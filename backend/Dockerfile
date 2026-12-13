@@ -5,6 +5,10 @@ COPY backend/requirements.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY shared ./shared
+COPY placement.py scoring.py ./
+COPY safety ./safety
+COPY policies ./policies
+COPY services ./services
 COPY backend ./backend
 
 ENV PYTHONPATH=/app:/app/shared

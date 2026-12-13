@@ -1,10 +1,14 @@
 alembic>=1.13,<2
 fastapi==0.163.1
+google-adk>=2.0,<3
+google-genai>=2.0,<4
 httpx>=0.28,<1
+kubernetes==37.0.2
 pgvector>=0.3,<1
 prometheus-client>=0.20,<1
 psycopg[binary]>=3.2,<4
 python-dotenv>=1.0,<2
+PyYAML>=6.0,<7
 requests>=2.31,<3
 sqlalchemy>=2.0,<3
 uvicorn[standard]>=0.30,<1
