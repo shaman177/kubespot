@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from kubernetes import client, config
 
+from controller.reclaimer import KubeSpotReclaimer
 from controller.scheduler import ControllerStats, KubeSpotScheduler
 from kubespot_common.config import settings
 from kubespot_common.observability import configure_logging
@@ -48,6 +49,8 @@ class _OpsHandler(BaseHTTPRequestHandler):
                 f"kubespot_controller_bind_retries_total {_STATS.bind_retries_total}",
                 "# TYPE kubespot_controller_unschedulable_total counter",
                 f"kubespot_controller_unschedulable_total {_STATS.unschedulable_total}",
+                "# TYPE kubespot_controller_reclaims_total counter",
+                f"kubespot_controller_reclaims_total {_STATS.reclaims_total}",
             ]
             body = ("\n".join(lines) + "\n").encode("utf-8")
             self.send_response(200)
@@ -81,6 +84,7 @@ def main() -> None:
     start_ops_server(settings.controller_port)
     core_v1 = _load_kube_client()
     scheduler = KubeSpotScheduler(core_v1=core_v1, cfg=settings, stats=_STATS)
+    reclaimer = KubeSpotReclaimer(core_v1=core_v1, cfg=settings, stats=_STATS)
     LOG.info(
         "KubeSpot controller ready (schedulerName=%s, backend=%s, ml=%s)",
         settings.scheduler_name,
@@ -91,6 +95,9 @@ def main() -> None:
     try:
         while True:
             try:
+                reclaimed = reclaimer.reconcile_once()
+                if reclaimed:
+                    LOG.info("Reclaimer completed %d cycle(s); running scheduler pass", len(reclaimed))
                 scheduler.run_once()
             except Exception as exc:  # noqa: BLE001
                 LOG.exception("Controller loop iteration error: %s", exc)
