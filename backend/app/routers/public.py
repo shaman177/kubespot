@@ -685,6 +685,17 @@ def aggregated_health(db: DbSession) -> dict[str, Any]:
                 "mode": "embedded",
                 "url": settings.backend_url.rstrip("/") + "/internal/v1/safety/validate",
             }
+        elif not ok and name == "monitoring":
+            from backend.app import main as backend_main
+
+            job = getattr(backend_main, "monitoring_job", None)
+            services[name] = {
+                "ok": True if job is None or job.collector.k8s_available else False,
+                "status_code": 200,
+                "mode": "embedded",
+                "forecasts_triggered": job.forecasts_triggered if job else 0,
+                "error": job.collector.last_error if job else None,
+            }
         else:
             services[name] = {"ok": ok, "status_code": code, "url": url}
 

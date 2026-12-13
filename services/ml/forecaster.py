@@ -361,9 +361,13 @@ class ForecastEngine:
             )
         return result
 
-    def evaluate_due(self, actuals_by_node: dict[str, dict[str, float]] | None = None) -> int:
+    def evaluate_due(
+        self,
+        actuals_by_node: dict[str, dict[str, float | None]] | None = None,
+        now: datetime | None = None,
+    ) -> int:
         """Compare due forecasts against actual node CPU/memory and persist evaluations."""
-        now = datetime.now(UTC)
+        now = now or datetime.now(UTC)
         still_pending: list[dict[str, Any]] = []
         evaluated = 0
 
@@ -378,7 +382,9 @@ class ForecastEngine:
                     if m.get("cpu_pct") is not None:
                         actuals_by_node[n["name"]] = {
                             "cpu_pct": float(m["cpu_pct"]),
-                            "memory_pct": float(m["memory_pct"]) if m.get("memory_pct") is not None else 0.0,
+                            "memory_pct": (
+                                float(m["memory_pct"]) if m.get("memory_pct") is not None else None
+                            ),
                         }
 
         for item in self.pending_forecasts:
