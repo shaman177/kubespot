@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.app.db import check_db_ready, init_db
+from backend.app.db import SessionLocal, check_db_ready, init_db
 from backend.app.loops import MonitoringForecastJob
 from backend.app.routers import internal, public
 from kubespot_common.config import settings
@@ -44,7 +44,9 @@ def create_app(*, enable_loops: bool | None = None) -> FastAPI:
         global monitoring_job
         try:
             init_db()
-            LOG.info("Backend initialized database tables.")
+            with SessionLocal() as db:
+                public.ensure_policies_indexed(db)
+            LOG.info("Backend initialized database tables and policy index.")
         except Exception as exc:  # noqa: BLE001 - allow startup probe to report not_ready
             LOG.warning("Database initialization deferred: %s", exc)
         task: asyncio.Task[None] | None = None

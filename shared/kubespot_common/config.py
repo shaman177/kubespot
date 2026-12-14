@@ -228,7 +228,7 @@ class KubeSpotSettings:
         default_factory=lambda: float(
             _env(
                 "KUBESPOT_RAG_MAX_DISTANCE",
-                "0.72",
+                "0.835",
                 legacy_name="KUBESOPT_RAG_MAX_DISTANCE",
             )
         )

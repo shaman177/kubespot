@@ -53,11 +53,17 @@ def retrieve_scheduling_policy(query: str) -> dict[str, Any]:
         "POST",
         settings.rag_url.rstrip("/") + "/retrieve",
         json_body={"query": query, "top_k": 4},
-        timeout=5.0,
+        timeout=2.0,
+        retries=0,
     )
     if ok and isinstance(body, dict):
         return body
-    return {"relevant": False, "chunks": []}
+    try:
+        from services.rag.engine import RagPolicyEngine
+
+        return RagPolicyEngine().retrieve(query, top_k=4)
+    except Exception:  # noqa: BLE001
+        return {"relevant": False, "chunks": []}
 
 
 def propose_scheduling_action(
@@ -116,29 +122,35 @@ def propose_scheduling_action(
                 }
                 break
 
-    # 2. Validate via deterministic Safety Engine (:8003)
+    # 2. Validate via deterministic Safety Engine (:8003 or embedded Backend endpoint)
+    safety_payload = {
+        "action_id": action_id,
+        "correlation_id": cid,
+        "action_type": action_type,
+        "source": "agent",
+        "target_node": target_node,
+        "workload": {
+            "namespace": ns,
+            "name": name,
+            "workload_class": workload_class,
+            "cpu_requested_cores": cpu_cores,
+            "memory_requested_mb": memory_mb,
+        },
+        "requested_resources": {"cpu_cores": cpu_cores, "memory_mb": memory_mb},
+        "victims": victims or [],
+        "context": context,
+    }
     ok_s, _, safety_body = request_json(
         "POST",
         settings.safety_url.rstrip("/") + "/validate",
-        json_body={
-            "action_id": action_id,
-            "correlation_id": cid,
-            "action_type": action_type,
-            "source": "agent",
-            "target_node": target_node,
-            "workload": {
-                "namespace": ns,
-                "name": name,
-                "workload_class": workload_class,
-                "cpu_requested_cores": cpu_cores,
-                "memory_requested_mb": memory_mb,
-            },
-            "requested_resources": {"cpu_cores": cpu_cores, "memory_mb": memory_mb},
-            "victims": victims or [],
-            "context": context,
-        },
-        timeout=5.0,
+        json_body=safety_payload,
+        timeout=2.0,
+        retries=0,
     )
+    if not ok_s:
+        ok_s, _, safety_body = post_internal(
+            "/internal/v1/safety/validate", safety_payload, timeout=3.0
+        )
 
     verdict = "rejected"
     reason_code = "safety_unavailable"

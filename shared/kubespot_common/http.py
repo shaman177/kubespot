@@ -32,13 +32,18 @@ def request_json(
 
     max_attempts = 1 + max(0, settings.http_retries if retries is None else retries)
     req_timeout = settings.http_timeout if timeout is None else timeout
+    target_url = (
+        url.replace("http://localhost:", "http://127.0.0.1:", 1)
+        if url.startswith("http://localhost:")
+        else url
+    )
 
     last_error: str = ""
     for attempt in range(max_attempts):
         try:
             resp = requests.request(
                 method=method.upper(),
-                url=url,
+                url=target_url,
                 json=json_body,
                 params=params,
                 headers=req_headers,

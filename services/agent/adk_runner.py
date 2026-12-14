@@ -15,6 +15,13 @@ from services.agent.tools import (
     get_resource_forecast,
     retrieve_scheduling_policy,
 )
+from services.rag.engine import (
+    is_decision_question,
+    match_decisions_for_question,
+    summarize_decision_record,
+)
+
+DEFAULT_ADK_TIMEOUT_SECONDS = 10.0
 
 AGENT_INSTRUCTION = (
     "You are the KubeSpot Policy Assistant. You explain Kubernetes scheduling and reclamation "
@@ -71,39 +78,43 @@ def deterministic_fallback_explain(
     question: str,
     decision_id: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministic explanation when Gemini/Ollama are unavailable."""
+    """Deterministic explanation when Gemini/Ollama are unavailable or timed out."""
     metrics = get_cluster_metrics()
     forecast_data = get_resource_forecast()
     policy_res = retrieve_scheduling_policy(question)
-    chunks = policy_res.get("chunks") or []
+    chunks = list(policy_res.get("chunks") or [])
     cluster = metrics.get("cluster") or {}
     nodes = metrics.get("nodes") or []
 
-    decision_block = ""
+    matched_decisions: list[dict[str, Any]] = []
     if decision_id:
         ok_d, _, d_body = request_json(
             "GET",
             settings.backend_url.rstrip("/") + f"/api/v1/decisions/{decision_id}",
             timeout=2.5,
+            retries=0,
         )
-        if ok_d and isinstance(d_body, dict):
-            decision_block = (
-                f"Decision `{decision_id}` for pod `{d_body.get('pod_namespace')}/{d_body.get('pod_name')}`: "
-                f"status={d_body.get('status')}, selected_node={d_body.get('selected_node') or 'none'}, "
-                f"score={d_body.get('winning_score')}, mode={d_body.get('scoring_mode')}, "
-                f"safety={d_body.get('safety_verdict')} ({d_body.get('safety_reason') or 'ok'}).\n\n"
-            )
-    else:
+        if ok_d and isinstance(d_body, dict) and d_body.get("decision_id"):
+            matched_decisions = [d_body]
+    if not matched_decisions:
         ok_dl, _, dl_body = request_json(
-            "GET", settings.backend_url.rstrip("/") + "/api/v1/decisions?limit=1", timeout=2.5
+            "GET",
+            settings.backend_url.rstrip("/") + "/api/v1/decisions?limit=25",
+            timeout=2.5,
+            retries=0,
         )
-        if ok_dl and isinstance(dl_body, dict) and dl_body.get("decisions"):
-            latest = dl_body["decisions"][0]
-            decision_block = (
-                f"Latest decision `{latest.get('decision_id')}` (`{latest.get('pod_namespace')}/{latest.get('pod_name')}`): "
-                f"status={latest.get('status')}, node={latest.get('selected_node') or 'none'}, "
-                f"score={latest.get('winning_score')}, mode={latest.get('scoring_mode')}.\n\n"
-            )
+        all_decs = list(dl_body.get("decisions") or []) if ok_dl and isinstance(dl_body, dict) else []
+        matched_decisions = match_decisions_for_question(question, all_decs)
+        dec_intent = is_decision_question(question, all_decs)
+    else:
+        dec_intent = True
+
+    if matched_decisions and not chunks:
+        chunks = list((policy_res.get("all_candidates") or [])[:2])
+
+    decision_block = ""
+    if matched_decisions:
+        decision_block = "\n".join(f"- {summarize_decision_record(d)}" for d in matched_decisions) + "\n\n"
 
     node_lines = []
     for n in nodes:
@@ -113,55 +124,112 @@ def deterministic_fallback_explain(
         cpu_pred = f"{f['predicted_cpu_pct']}%" if f.get("predicted_cpu_pct") is not None else "n/a"
         node_lines.append(f"- `{n['name']}` ({n['status']}): CPU now {cpu_cur}, predicted 5m CPU {cpu_pred}")
 
-    if not chunks:
-        answer = (
-            f"Cluster `{cluster.get('name', settings.cluster_name)}`: "
-            f"{cluster.get('ready_nodes', 0)}/{cluster.get('nodes', len(nodes))} nodes ready, "
-            f"{cluster.get('pods', 0)} pods.\n\n"
-            + decision_block
-            + ("No matching policy found for that question." if not decision_block else "")
-        ).strip()
+    sources = [
+        {
+            "source": f"decision:{d['decision_id']}",
+            "distance": 0.0,
+            "excerpt": summarize_decision_record(d)[:220],
+        }
+        for d in matched_decisions
+    ] + [
+        {"source": c["source"], "distance": c["distance"], "excerpt": c["content"][:220]}
+        for c in chunks
+    ]
+
+    if not chunks and not matched_decisions:
+        if dec_intent:
+            answer = (
+                f"Cluster `{cluster.get('name', settings.cluster_name)}`: "
+                f"{cluster.get('ready_nodes', 0)}/{cluster.get('nodes', len(nodes))} nodes ready, "
+                f"{cluster.get('pods', 0)} pods.\n\n"
+                "No matching scheduling decision recorded yet."
+            )
+            return {
+                "answer": answer,
+                "sources": [],
+                "engine_used": "deterministic_template",
+                "tool_calls": ["get_cluster_metrics", "get_resource_forecast", "retrieve_scheduling_policy"],
+                "live_state": cluster,
+            }
         return {
-            "answer": answer,
+            "answer": (
+                f"Cluster `{cluster.get('name', settings.cluster_name)}`: "
+                f"{cluster.get('ready_nodes', 0)}/{cluster.get('nodes', len(nodes))} nodes ready, "
+                f"{cluster.get('pods', 0)} pods.\n\n"
+                "No matching policy or scheduling record found for that question."
+            ),
             "sources": [],
-            "engine_used": "deterministic_template",
-            "tool_calls": ["get_cluster_metrics", "get_resource_forecast", "retrieve_scheduling_policy"],
+            "engine_used": "guardrail",
+            "tool_calls": ["get_cluster_metrics", "retrieve_scheduling_policy"],
             "live_state": cluster,
         }
 
-    policy_lines = [f"- **{c['source']}**: {c['content']}" for c in chunks]
     eval_sum = forecast_data.get("evaluation_summary") or {}
     mae_note = (
         f"Forecast checks: {eval_sum.get('total_checks', 0)} (CPU MAE: {eval_sum.get('cpu_mae')}%)."
         if eval_sum
         else ""
     )
-    answer = (
+    policy_lines = [f"- **{c['source']}**: {c['content']}" for c in chunks]
+    sections = [
         f"Measured cluster state (`{cluster.get('name', settings.cluster_name)}`): "
         f"{cluster.get('ready_nodes', 0)}/{cluster.get('nodes', len(nodes))} nodes ready, "
-        f"{cluster.get('pods', 0)} pods. {mae_note}\n\n"
-        + decision_block
-        + ("\n".join(node_lines) + "\n\n" if node_lines else "")
-        + "Grounded policy & decision citations:\n"
-        + "\n".join(policy_lines)
-    )
+        f"{cluster.get('pods', 0)} pods. {mae_note}".strip()
+    ]
+    if decision_block:
+        sections.append("Decision records:\n" + decision_block.strip())
+    if node_lines:
+        sections.append("Nodes:\n" + "\n".join(node_lines))
+    if policy_lines:
+        sections.append("Grounded policy citations:\n" + "\n".join(policy_lines))
+
     return {
-        "answer": answer,
-        "sources": [{"source": c["source"], "distance": c["distance"], "excerpt": c["content"][:220]} for c in chunks],
+        "answer": "\n\n".join(sections),
+        "sources": sources,
         "engine_used": "deterministic_template",
         "tool_calls": ["get_cluster_metrics", "get_resource_forecast", "retrieve_scheduling_policy"],
         "live_state": cluster,
     }
 
 
-async def answer_question(question: str, decision_id: str | None = None, backend: str | None = None) -> dict[str, Any]:
-    """Answer via Google ADK (Gemini) when enabled, else RAG/Ollama, else deterministic template."""
+async def _run_adk_with_retry(
+    prompt: str,
+    *,
+    timeout_seconds: float = DEFAULT_ADK_TIMEOUT_SECONDS,
+    max_attempts: int = 2,
+) -> str | None:
+    for attempt in range(max_attempts):
+        task = asyncio.create_task(_run_adk_async(prompt))
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=timeout_seconds)
+            if task in done:
+                ans = task.result()
+                if ans:
+                    return ans
+            else:
+                task.cancel()
+        except Exception:  # noqa: BLE001
+            if not task.done():
+                task.cancel()
+        if attempt + 1 < max_attempts:
+            continue
+    return None
+
+
+async def answer_question(
+    question: str,
+    decision_id: str | None = None,
+    backend: str | None = None,
+    *,
+    adk_timeout_seconds: float = DEFAULT_ADK_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Answer via Google ADK (bounded + 1 retry), else RAG/Ollama, else deterministic template. Never 503."""
     if backend in (None, "auto", "gemini") and os.environ.get("GEMINI_API_KEY"):
         prompt = question if not decision_id else f"Decision ID context: {decision_id}\n\nQuestion: {question}"
-        adk_answer = await asyncio.wait_for(_run_adk_async(prompt), timeout=45.0)
+        adk_answer = await _run_adk_with_retry(prompt, timeout_seconds=adk_timeout_seconds, max_attempts=2)
         if adk_answer:
-            metrics = get_cluster_metrics()
-            policy_res = retrieve_scheduling_policy(question)
+            metrics = await asyncio.to_thread(get_cluster_metrics)
+            policy_res = await asyncio.to_thread(retrieve_scheduling_policy, question)
             chunks = policy_res.get("chunks") or []
             return {
                 "answer": adk_answer,
@@ -171,12 +239,13 @@ async def answer_question(question: str, decision_id: str | None = None, backend
                 "live_state": metrics.get("cluster", {}),
             }
 
-    if backend in (None, "auto", "ollama"):
-        ok_r, _, rag_body = request_json(
+    if backend in (None, "auto", "ollama") and os.getenv("KUBESPOT_RAG_URL"):
+        ok_r, _, rag_body = await asyncio.to_thread(
+            request_json,
             "POST",
             settings.rag_url.rstrip("/") + "/answer",
             json_body={"question": question, "backend": "ollama"},
-            timeout=30.0,
+            timeout=5.0,
             retries=0,
         )
         if ok_r and isinstance(rag_body, dict) and str(rag_body.get("engine_used", "")).startswith("ollama"):
@@ -185,4 +254,4 @@ async def answer_question(question: str, decision_id: str | None = None, backend
                 "tool_calls": ["retrieve_scheduling_policy", "get_cluster_metrics"],
             }
 
-    return deterministic_fallback_explain(question, decision_id=decision_id)
+    return await asyncio.to_thread(deterministic_fallback_explain, question, decision_id=decision_id)

@@ -165,6 +165,63 @@ def ask_ollama(prompt: str) -> str | None:
         return None
 
 
+DECISION_INTENT_RE = re.compile(
+    r"\b(why|placed|land|landed|scheduled|selected|chosen|decision|decisions|"
+    r"candidate|candidates|score|scored|scoring|reclaim|reclaimed|reclamation|"
+    r"evict|evicted|eviction|latest pod|last pod|critical pod|worker-\d+)\b",
+    re.IGNORECASE,
+)
+DECISION_ID_RE = re.compile(r"\bdec-[a-z0-9]+\b", re.IGNORECASE)
+
+
+def match_decisions_for_question(
+    question: str,
+    decisions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Match decisions referenced by decision_id, pod_name, selected_node, or placement intent."""
+    if not decisions:
+        return []
+    q_lower = question.lower()
+    id_match = DECISION_ID_RE.search(q_lower)
+    if id_match:
+        did = id_match.group(0)
+        exact = [d for d in decisions if str(d.get("decision_id", "")).lower() == did]
+        if exact:
+            return exact[:2]
+
+    by_pod = [
+        d
+        for d in decisions
+        if d.get("pod_name") and str(d["pod_name"]).lower() in q_lower
+    ]
+    if by_pod:
+        return by_pod[:2]
+
+    by_node = [
+        d
+        for d in decisions
+        if d.get("selected_node") and str(d["selected_node"]).lower() in q_lower
+    ]
+    if by_node:
+        return by_node[:2]
+
+    if DECISION_INTENT_RE.search(q_lower):
+        return decisions[:2]
+    return []
+
+
+def is_decision_question(question: str, decisions: list[dict[str, Any]] | None = None) -> bool:
+    if DECISION_ID_RE.search(question) or DECISION_INTENT_RE.search(question):
+        return True
+    q_lower = question.lower()
+    for d in decisions or []:
+        pod = str(d.get("pod_name") or "").lower()
+        node = str(d.get("selected_node") or "").lower()
+        if (pod and pod in q_lower) or (node and node in q_lower):
+            return True
+    return False
+
+
 class RagPolicyEngine:
     """Orchestrates policy indexing, vector retrieval, guardrail, and LLM explanations."""
 
@@ -211,13 +268,54 @@ class RagPolicyEngine:
             "all_candidates": chunks,
         }
 
+    def _fetch_recent_decisions(self) -> list[dict[str, Any]]:
+        ok, _code, body = request_json(
+            "GET",
+            settings.backend_url.rstrip("/") + "/api/v1/decisions?limit=25",
+            timeout=2.5,
+            retries=0,
+        )
+        if ok and isinstance(body, dict):
+            return list(body.get("decisions") or [])
+        return []
+
     def answer(self, question: str, top_k: int = 4, backend: str | None = None) -> dict[str, Any]:
         live = fetch_live_state()
+        decisions = self._fetch_recent_decisions()
+        matched_decisions = match_decisions_for_question(question, decisions)
+        decision_intent = is_decision_question(question, decisions)
+
         ret = self.retrieve(question, top_k=top_k)
         chunks = ret["chunks"]
-        sources = [{"source": c["source"], "distance": c["distance"], "excerpt": c["content"][:220]} for c in chunks]
+        # Decision/pod/node questions bypass the vector distance guardrail via structured decision lookup,
+        # while still attaching top policy chunks for grounded citations.
+        if matched_decisions and not chunks:
+            chunks = (ret.get("all_candidates") or [])[:2]
 
-        if not chunks:
+        sources: list[dict[str, Any]] = [
+            {
+                "source": f"decision:{d['decision_id']}",
+                "distance": 0.0,
+                "excerpt": summarize_decision_record(d)[:220],
+            }
+            for d in matched_decisions
+        ] + [
+            {"source": c["source"], "distance": c["distance"], "excerpt": c["content"][:220]}
+            for c in chunks
+        ]
+
+        if not chunks and not matched_decisions:
+            if decision_intent:
+                return {
+                    "answer": (
+                        f"{live['summary']}\n\n"
+                        "No scheduling decisions have been recorded yet. Deploy a workload with "
+                        "`schedulerName: kubespot-scheduler` or run the demo first."
+                    ),
+                    "sources": [],
+                    "engine_used": "structured_decision",
+                    "live_state": live,
+                }
             return {
                 "answer": "No matching policy or scheduling record found for that question.",
                 "sources": [],
@@ -225,7 +323,9 @@ class RagPolicyEngine:
                 "live_state": live,
             }
 
-        context = "\n\n".join(f"[{c['source']}] {c['content']}" for c in chunks)
+        decision_context = "\n".join(summarize_decision_record(d) for d in matched_decisions)
+        policy_context = "\n\n".join(f"[{c['source']}] {c['content']}" for c in chunks)
+        context = "\n\n".join(part for part in (decision_context, policy_context) if part)
         prompt = (
             "You are the KubeSpot Policy Assistant. Answer clearly using only the retrieved policies, "
             "scheduling records, and measured live cluster state below. Cite exact source paths and numbers.\n\n"
@@ -244,15 +344,17 @@ class RagPolicyEngine:
             if ans:
                 return {"answer": ans, "sources": sources, "engine_used": f"ollama:{settings.ollama_model}", "live_state": live}
 
-        # Deterministic retrieval-only fallback
-        summary_lines = [f"- **{c['source']}**: {c['content']}" for c in chunks]
+        # Deterministic structured / retrieval-only fallback
+        lines: list[str] = []
+        if matched_decisions:
+            lines.append("Structured decision records:")
+            lines.extend(f"- {summarize_decision_record(d)}" for d in matched_decisions)
+        if chunks:
+            lines.append("Matching policy citations:")
+            lines.extend(f"- **{c['source']}**: {c['content']}" for c in chunks)
         return {
-            "answer": (
-                f"{live['summary']}\n\n"
-                "Matching policy & decision records (retrieval-only mode):\n"
-                + "\n".join(summary_lines)
-            ),
+            "answer": f"{live['summary']}\n\n" + "\n".join(lines),
             "sources": sources,
-            "engine_used": "retrieval_only",
+            "engine_used": "structured_decision" if matched_decisions and not ret["chunks"] else "retrieval_only",
             "live_state": live,
         }
