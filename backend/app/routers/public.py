@@ -916,6 +916,8 @@ def cluster_state(db: DbSession) -> dict[str, Any]:
     decisions_data = list_decisions(db, limit=25)["decisions"]
     actions_data = list_actions(db, limit=25)["actions"]
     eval_data = get_forecast_evaluation(db)["summary"]
+    from backend.app.demo import demo_runner
+
     return {
         "cluster": health["cluster"],
         "services": health["services"],
@@ -924,8 +926,30 @@ def cluster_state(db: DbSession) -> dict[str, Any]:
         "decisions": decisions_data,
         "actions": actions_data,
         "evaluation": eval_data,
+        "demo": demo_runner.status(),
         "updated_at": datetime.now(UTC).isoformat(),
     }
+
+
+@router.post("/demo/run")
+def run_demo(wait: bool = False) -> dict[str, Any]:
+    from backend.app.demo import demo_runner
+
+    return demo_runner.start(wait=wait)
+
+
+@router.get("/demo/status")
+def demo_status() -> dict[str, Any]:
+    from backend.app.demo import demo_runner
+
+    return demo_runner.status()
+
+
+@router.post("/demo/reset")
+def reset_demo() -> dict[str, Any]:
+    from backend.app.demo import demo_runner
+
+    return demo_runner.reset()
 
 
 @router.get("/safety/rules")

@@ -15,7 +15,7 @@ spec:
       labels:
         app: kubespot-backend
     spec:
-      serviceAccountName: kubespot-controller
+      serviceAccountName: kubespot-backend
       containers:
         - name: backend
           image: kubespot-backend:dev

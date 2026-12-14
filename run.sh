@@ -70,7 +70,16 @@ case "$CMD" in
     (cd frontend && npm run dev -- --host 127.0.0.1 --port 5173 >"../$RUN_DIR/frontend.log" 2>&1) & echo $! >"$RUN_DIR/frontend.pid"
     echo "KubeSpot is UP: http://localhost:5173 (Backend :8080, ML :8000, Prom :9090)"
     ;;
-  demo)  curl -fsS -X POST http://localhost:8080/api/v1/demo/run ;;
+  demo)
+    curl -fsS -X POST http://localhost:8080/api/v1/demo/run >/dev/null
+    for _ in $(seq 1 90); do
+      st=$(curl -fsS http://localhost:8080/api/v1/demo/status)
+      echo "$st"
+      echo "$st" | grep -q '"status":"completed"' && break
+      echo "$st" | grep -q '"status":"failed"' && exit 1
+      sleep 2
+    done
+    ;;
   reset) curl -fsS -X POST http://localhost:8080/api/v1/demo/reset ;;
   e2e)   "$PYTHON" -m pytest -m e2e -v ;;
   *)     echo "Usage: $0 {doctor|up|down|demo|test|e2e|reset}" >&2; exit 2 ;;

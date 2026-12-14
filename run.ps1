@@ -331,8 +331,22 @@ switch ($Command) {
     "down"   { Run-Down }
     "test"   { & (Join-Path $Root "scripts\check.ps1") }
     "demo"   {
-        Write-Host "Running KubeSpot demo scenario..." -ForegroundColor Cyan
-        Invoke-RestMethod -Method Post -Uri "http://localhost:$($Ports.backend)/api/v1/demo/run" | ConvertTo-Json -Depth 5
+        Write-Host "Running KubeSpot 4-step demo scenario..." -ForegroundColor Cyan
+        $base = "http://localhost:$($Ports.backend)"
+        $st = Invoke-RestMethod -Method Post -Uri "$base/api/v1/demo/run"
+        $lastStep = -1
+        $deadline = (Get-Date).AddMinutes(3)
+        while ((Get-Date) -lt $deadline) {
+            $st = Invoke-RestMethod -Method Get -Uri "$base/api/v1/demo/status" -TimeoutSec 5
+            if ($st.step -ne $lastStep -or $st.status -in @("completed", "failed")) {
+                Write-Host ("  [{0}] {1}" -f $st.status, $st.message)
+                $lastStep = $st.step
+            }
+            if ($st.status -eq "completed") { break }
+            if ($st.status -eq "failed") { throw "Demo failed: $($st.error)" }
+            Start-Sleep -Seconds 2
+        }
+        $st | ConvertTo-Json -Depth 5
     }
     "reset"  {
         Write-Host "Resetting KubeSpot demo workloads..." -ForegroundColor Yellow

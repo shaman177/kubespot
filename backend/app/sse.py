@@ -10,11 +10,18 @@ from typing import Any
 
 
 class EventBroker:
-    """Broadcasts JSON events to connected SSE dashboard clients."""
+    """Thread-safe broadcast broker for connected SSE dashboard clients."""
 
     def __init__(self) -> None:
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._subscribers: set[tuple[asyncio.AbstractEventLoop | None, asyncio.Queue[dict[str, Any]]]] = set()
         self._seq: int = 0
+
+    @staticmethod
+    def _enqueue(queue: asyncio.Queue[dict[str, Any]], envelope: dict[str, Any]) -> None:
+        try:
+            queue.put_nowait(envelope)
+        except asyncio.QueueFull:
+            pass
 
     def publish(self, event_type: str, data: dict[str, Any]) -> None:
         self._seq += 1
@@ -24,18 +31,24 @@ class EventBroker:
             "ts": datetime.now(UTC).isoformat(),
             "data": data,
         }
-        stale: list[asyncio.Queue[dict[str, Any]]] = []
-        for queue in self._subscribers:
+        stale: list[tuple[asyncio.AbstractEventLoop | None, asyncio.Queue[dict[str, Any]]]] = []
+        for sub in list(self._subscribers):
+            loop, queue = sub
             try:
-                queue.put_nowait(envelope)
-            except asyncio.QueueFull:
-                stale.append(queue)
-        for queue in stale:
-            self._subscribers.discard(queue)
+                if loop is not None and loop.is_running():
+                    loop.call_soon_threadsafe(self._enqueue, queue, envelope)
+                else:
+                    queue.put_nowait(envelope)
+            except (RuntimeError, asyncio.QueueFull):
+                stale.append(sub)
+        for sub in stale:
+            self._subscribers.discard(sub)
 
     async def subscribe(self) -> AsyncIterator[str]:
+        loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
-        self._subscribers.add(queue)
+        sub = (loop, queue)
+        self._subscribers.add(sub)
         try:
             yield f"event: connected\ndata: {json.dumps({'ts': datetime.now(UTC).isoformat()})}\n\n"
             while True:
@@ -46,7 +59,7 @@ class EventBroker:
                 except TimeoutError:
                     yield ": keepalive\n\n"
         finally:
-            self._subscribers.discard(queue)
+            self._subscribers.discard(sub)
 
 
 broker = EventBroker()
