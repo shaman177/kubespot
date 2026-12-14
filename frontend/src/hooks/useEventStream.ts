@@ -24,23 +24,25 @@ export function useEventStream() {
         setLastEventAt(new Date().toISOString());
       });
 
-      const invalidateAll = (keys: string[][]) => {
+      const invalidate = (keys: string[][]) => {
         setLastEventAt(new Date().toISOString());
         for (const k of keys) {
           qc.invalidateQueries({ queryKey: k });
         }
       };
 
-      source.addEventListener("metric", () =>
-        invalidateAll([["nodes"], ["forecasts"], ["health"]])
-      );
-      source.addEventListener("nodes", () => invalidateAll([["nodes"], ["health"]]));
-      source.addEventListener("workloads", () => invalidateAll([["pods"], ["nodes"], ["health"]]));
-      source.addEventListener("event", () => invalidateAll([["events"]]));
-      source.addEventListener("forecast", () => invalidateAll([["forecasts"], ["nodes"]]));
-      source.addEventListener("evaluation", () => invalidateAll([["evaluation"]]));
-      source.addEventListener("decision", () => invalidateAll([["decisions"], ["audit"], ["health"]]));
-      source.addEventListener("action", () => invalidateAll([["actions"], ["audit"]]));
+      const refreshCore = () =>
+        invalidate([["state"], ["evaluation"], ["forecasts"], ["audit"], ["evaluation-runs"]]);
+
+      source.addEventListener("state", refreshCore);
+      source.addEventListener("demo-step", () => invalidate([["state"], ["audit"]]));
+      source.addEventListener("metric", () => invalidate([["state"], ["forecasts"]]));
+      source.addEventListener("nodes", () => invalidate([["state"]]));
+      source.addEventListener("workloads", () => invalidate([["state"]]));
+      source.addEventListener("forecast", () => invalidate([["state"], ["forecasts"]]));
+      source.addEventListener("evaluation", () => invalidate([["state"], ["evaluation"]]));
+      source.addEventListener("decision", () => invalidate([["state"], ["audit"]]));
+      source.addEventListener("action", () => invalidate([["state"], ["audit"]]));
 
       source.onerror = () => {
         if (closed) return;

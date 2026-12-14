@@ -51,13 +51,55 @@ export function statusTone(
   status: string | null | undefined
 ): "ok" | "warn" | "err" | "accent" | "unknown" {
   const s = (status || "").toLowerCase();
-  if (["running", "ready", "scheduled", "approved", "executed", "ml", "real", "ok"].includes(s)) {
+  if (
+    [
+      "running",
+      "ready",
+      "scheduled",
+      "approved",
+      "executed",
+      "evicted",
+      "verified",
+      "done",
+      "completed",
+      "ml",
+      "real",
+      "ok",
+      "info",
+    ].includes(s)
+  ) {
     return "ok";
   }
-  if (["pending", "dry_run", "fallback", "proposed", "validated", "synthetic", "simulated", "partial"].includes(s)) {
+  if (
+    [
+      "pending",
+      "dry_run",
+      "fallback",
+      "xgboost_heuristic",
+      "heuristic",
+      "proposed",
+      "validated",
+      "synthetic",
+      "simulated",
+      "partial",
+      "warning",
+      "warn",
+    ].includes(s)
+  ) {
     return "warn";
   }
-  if (["rejected", "failed", "unschedulable", "notready", "error", "bind_failed", "safety_unavailable"].includes(s)) {
+  if (
+    [
+      "rejected",
+      "failed",
+      "unschedulable",
+      "notready",
+      "error",
+      "bind_failed",
+      "safety_unavailable",
+      "timeout",
+    ].includes(s)
+  ) {
     return "err";
   }
   return "unknown";

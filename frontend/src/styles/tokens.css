@@ -45,4 +45,12 @@
   --accent: #5B9BF0;
   --accent-hover: #7DB0F5;
   --accent-soft: #16253B;
+  --ok: #34D399;
+  --ok-soft: #132D22;
+  --warn: #FBBF24;
+  --warn-soft: #302412;
+  --err: #F87171;
+  --err-soft: #311717;
+  --unknown: #9CA3AF;
+  --unknown-soft: #1E2530;
 }

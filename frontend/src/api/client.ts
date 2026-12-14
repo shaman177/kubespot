@@ -1,4 +1,4 @@
-/** Typed API client for Backend (:8080) and Node Lab (:8100). */
+/** Typed API client for Backend (:8080). */
 
 export interface NodeMetric {
   ts: string;
@@ -59,17 +59,6 @@ export interface ClusterPod {
   cpu_requested_cores: number;
   memory_requested_mb: number;
   updated_at: string;
-}
-
-export interface ClusterEvent {
-  id: number;
-  ts: string;
-  namespace: string;
-  event_type: string;
-  involved_object: string;
-  reason: string;
-  message: string;
-  source: string;
 }
 
 export interface DecisionCandidate {
@@ -141,6 +130,7 @@ export interface ForecastEvaluationSummary {
 
 export interface ForecastCheck {
   id: number;
+  forecast_id?: number | null;
   node_name: string;
   target_at: string;
   evaluated_at: string;
@@ -182,6 +172,8 @@ export interface EvaluationRunItem {
   reclamation_time_ms: number | null;
   forecast_cpu_mae: number | null;
   forecast_cpu_rmse: number | null;
+  forecast_mem_mae: number | null;
+  forecast_mem_rmse: number | null;
 }
 
 export interface AssistantResponse {
@@ -190,6 +182,48 @@ export interface AssistantResponse {
   engine_used: string;
   tool_calls?: string[];
   live_state: Record<string, unknown>;
+}
+
+export interface DemoStepItem {
+  step: number;
+  name: string;
+  label: string;
+  status: "pending" | "running" | "done" | "failed" | string;
+}
+
+export interface DemoStatus {
+  status: "idle" | "running" | "completed" | "failed" | string;
+  step: number;
+  total_steps: number;
+  step_name: string;
+  message: string;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+  batch_placements: Record<string, string | null>;
+  critical_placement: string | null;
+  steps: DemoStepItem[];
+}
+
+export interface ServiceHealth {
+  ok: boolean;
+  status_code?: number | null;
+  url?: string;
+  mode?: string;
+  forecasts_triggered?: number;
+  error?: string | null;
+}
+
+export interface ClusterState {
+  cluster: { name: string; nodes: number; ready_nodes: number; pods: number };
+  services: Record<string, ServiceHealth>;
+  nodes: ClusterNode[];
+  pods: ClusterPod[];
+  decisions: DecisionRecord[];
+  actions: ActionRecord[];
+  evaluation: ForecastEvaluationSummary;
+  demo: DemoStatus;
+  updated_at: string;
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -214,14 +248,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
 }
 
 export const api = {
-  health: () =>
-    apiFetch<{
-      cluster: { name: string; nodes: number; ready_nodes: number; pods: number };
-      services: Record<string, { ok: boolean; url?: string }>;
-    }>("/api/v1/health"),
-  nodes: () => apiFetch<{ nodes: ClusterNode[] }>("/api/v1/nodes"),
-  pods: () => apiFetch<{ pods: ClusterPod[] }>("/api/v1/pods"),
-  events: (limit = 50) => apiFetch<{ events: ClusterEvent[] }>(`/api/v1/events?limit=${limit}`),
+  state: () => apiFetch<ClusterState>("/api/v1/state"),
   forecasts: (node?: string) =>
     apiFetch<{
       forecasts: (NodeForecast & { id: number; node_name: string })[];
@@ -230,18 +257,18 @@ export const api = {
   evaluation: () =>
     apiFetch<{
       summary: ForecastEvaluationSummary;
-      models: Record<string, { checks: number; cpu_mae: number | null; cpu_rmse: number | null; memory_mae: number | null; memory_rmse: number | null }>;
+      models: Record<
+        string,
+        {
+          checks: number;
+          cpu_mae: number | null;
+          cpu_rmse: number | null;
+          memory_mae: number | null;
+          memory_rmse: number | null;
+        }
+      >;
       checks: ForecastCheck[];
     }>("/api/v1/evaluation"),
-  decisions: (node?: string) =>
-    apiFetch<{ decisions: DecisionRecord[] }>(
-      `/api/v1/decisions${node ? `?node=${encodeURIComponent(node)}` : ""}`
-    ),
-  decision: (id: string) => apiFetch<DecisionRecord>(`/api/v1/decisions/${encodeURIComponent(id)}`),
-  actions: (actionType?: string) =>
-    apiFetch<{ actions: ActionRecord[] }>(
-      `/api/v1/actions${actionType ? `?action_type=${encodeURIComponent(actionType)}` : ""}`
-    ),
   audit: (params: URLSearchParams) =>
     apiFetch<{ total: number; items: AuditItem[] }>(`/api/v1/audit?${params.toString()}`),
   evaluationRuns: () => apiFetch<{ runs: EvaluationRunItem[] }>("/api/v1/evaluation-runs"),
@@ -250,52 +277,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ question, decision_id: decisionId || null }),
     }),
-  labState: () =>
-    apiFetch<{
-      nodes: {
-        name: string;
-        cpu_cores: number;
-        memory_mb: number;
-        cpu_used: number;
-        memory_used_mb: number;
-        cpu_percent: number;
-        memory_percent: number;
-        pods: number;
-        labels: Record<string, string>;
-        unschedulable: boolean;
-      }[];
-      workloads: {
-        id: string;
-        name: string;
-        cpu_cores: number;
-        memory_mb: number;
-        replicas: number;
-        status: string;
-        unplaced: number;
-        placements: { node: string; score: number; predicted_cpu_5m: number; mode: string }[];
-      }[];
-      summary: {
-        nodes: number;
-        workloads: number;
-        replicas: number;
-        pending_replicas: number;
-        cpu_percent: number;
-        memory_percent: number;
-      };
-      events: { id: number; ts: string; level: string; source: string; message: string }[];
-      ml_service?: { usable: boolean };
-    }>("/lab-api/state"),
-  labCreateNode: (body: Record<string, unknown>) =>
-    apiFetch("/lab-api/nodes", { method: "POST", body: JSON.stringify(body) }),
-  labCordonNode: (name: string, cordon: boolean) =>
-    apiFetch(`/lab-api/nodes/${encodeURIComponent(name)}/cordon`, {
+  demoRun: (wait = false) =>
+    apiFetch<DemoStatus>(`/api/v1/demo/run?wait=${wait ? "true" : "false"}`, {
       method: "POST",
-      body: JSON.stringify({ cordon }),
     }),
-  labDeleteNode: (name: string) =>
-    apiFetch(`/lab-api/nodes/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  labSubmitWorkload: (body: Record<string, unknown>) =>
-    apiFetch("/lab-api/workloads", { method: "POST", body: JSON.stringify(body) }),
-  labDeleteWorkload: (id: string) =>
-    apiFetch(`/lab-api/workloads/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  demoReset: () =>
+    apiFetch<{ status: string; deleted_pods: number; demo: DemoStatus }>("/api/v1/demo/reset", {
+      method: "POST",
+    }),
 };
