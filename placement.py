@@ -55,12 +55,12 @@ def parse_quantity(value: Any) -> float:
         return float(value)
 
     text = str(value).strip()
-    for suffix, multiplier in BINARY_SUFFIXES.items():
-        if text.endswith(suffix):
-            return float(text[: -len(suffix)]) * multiplier
-    for suffix, multiplier in DECIMAL_SUFFIXES.items():
-        if suffix and text.endswith(suffix):
-            return float(text[: -len(suffix)]) * multiplier
+    for b_suffix, b_multiplier in BINARY_SUFFIXES.items():
+        if text.endswith(b_suffix):
+            return float(text[: -len(b_suffix)]) * b_multiplier
+    for d_suffix, d_multiplier in DECIMAL_SUFFIXES.items():
+        if d_suffix and text.endswith(d_suffix):
+            return float(text[: -len(d_suffix)]) * d_multiplier
 
     # Scientific notation such as "1e3" or a plain number.
     return float(text)

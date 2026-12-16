@@ -22,11 +22,11 @@ _LOG = logging.getLogger("kubespot.config")
 
 def _env(name: str, default: str, legacy_name: str | None = None) -> str:
     val = os.getenv(name)
-    if val not in (None, ""):
+    if val is not None and val != "":
         return val
     if legacy_name:
         legacy_val = os.getenv(legacy_name)
-        if legacy_val not in (None, ""):
+        if legacy_val is not None and legacy_val != "":
             msg = f"Deprecated env var {legacy_name} used; switch to {name}."
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
             _LOG.warning(msg)

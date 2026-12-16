@@ -550,9 +550,9 @@ def search_policy_chunks(payload: dict[str, Any], db: DbSession) -> dict[str, An
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         dist_expr = cast(PolicyChunk.embedding, Vector(384)).cosine_distance(query_vec).label("distance")
-        rows = db.execute(
-            select(PolicyChunk, dist_expr).order_by(dist_expr).limit(top_k)
-        ).all()
+        rows: list[Any] = list(
+            db.execute(select(PolicyChunk, dist_expr).order_by(dist_expr).limit(top_k)).all()
+        )
         return {
             "chunks": [
                 {

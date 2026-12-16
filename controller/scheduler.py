@@ -652,6 +652,6 @@ class KubeSpotScheduler:
         for pod in pending:
             res = self.schedule_pod(pod, nodes, all_pods, prom_snapshot)
             results.append(res)
-            if res["status"] == "scheduled" and res["selected_node"]:
+            if res["status"] == "scheduled" and res["selected_node"] and pod.spec is not None:
                 pod.spec.node_name = res["selected_node"]
         return results

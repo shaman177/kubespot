@@ -215,3 +215,71 @@ def test_live_gemini_adk_smoke_when_key_present(tmp_path, monkeypatch):
     assert body["answer"]
     # Either live ADK succeeds OR graceful fallback reports deterministic_template (never 503)
     assert body["engine_used"].startswith("adk:") or body["engine_used"] == "deterministic_template"
+
+
+def test_rag_engine_llm_chains_and_empty_decision_routing(tmp_path, monkeypatch):
+    from services.rag import engine as rag_mod
+
+    backend_db.configure_database(f"sqlite:///{tmp_path / 'f11_rag.db'}")
+    backend_db.init_db()
+    backend_client = TestClient(create_backend_app())
+    _bridge_http(monkeypatch, backend_client)
+
+    eng = RagPolicyEngine()
+    eng.reindex()
+
+    # Empty decision intent returns structured_decision prompt guidance cleanly
+    res_empty_dec = eng.answer("Why did pod ghost-pod land on worker-9?")
+    assert res_empty_dec["engine_used"] == "structured_decision"
+    assert "No scheduling decisions" in res_empty_dec["answer"]
+
+    # Backend unreachable branch of fetch_live_state()
+    monkeypatch.setattr(rag_mod, "request_json", lambda *a, **kw: (False, 0, {}))
+    live_down = rag_mod.fetch_live_state()
+    assert live_down["available"] is False
+
+    # Restoring bridged HTTP for answer() paths
+    _bridge_http(monkeypatch, backend_client)
+
+    # ask_gemini with mocked client vs missing key
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert rag_mod.ask_gemini("hi") is None
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(rag_mod, "ask_gemini", lambda p: "Gemini answer citing policy.")
+    res_gem = eng.answer("What are the minimum CPU reservations?", backend="gemini")
+    assert res_gem["engine_used"].startswith("gemini:")
+
+    # ask_ollama mocked path (qwen3 strip <think>)
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        rag_mod,
+        "settings",
+        SimpleNamespace(**{**rag_mod.settings.__dict__, "ollama_model": "qwen3:8b"}),
+    )
+    monkeypatch.setattr(
+        rag_mod.requests,
+        "get",
+        lambda *a, **kw: _FakeResp({"models": [{"name": "qwen3:8b"}]}),
+    )
+    monkeypatch.setattr(
+        rag_mod.requests,
+        "post",
+        lambda *a, **kw: _FakeResp({"response": "<think>internal</think>Grounded Ollama answer."}),
+    )
+    assert rag_mod.ask_ollama("prompt") == "Grounded Ollama answer."
+
+    res_ol = eng.answer("What are the minimum CPU reservations?", backend="ollama")
+    assert res_ol["engine_used"] == "ollama:qwen3:8b"
+    assert res_ol["answer"] == "Grounded Ollama answer."

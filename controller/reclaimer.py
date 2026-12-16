@@ -347,7 +347,12 @@ class KubeSpotReclaimer:
             try:
                 nodes = list(self.core_v1.list_node().items or [])
                 node_obj = next(
-                    (n for n in nodes if str(n.metadata.name) == target_node), None
+                    (
+                        n
+                        for n in nodes
+                        if n.metadata is not None and str(n.metadata.name) == target_node
+                    ),
+                    None,
                 )
                 all_pods = list(self.core_v1.list_pod_for_all_namespaces().items or [])
             except Exception as exc:  # noqa: BLE001
@@ -366,7 +371,8 @@ class KubeSpotReclaimer:
                     not in ("Succeeded", "Failed")
                 ]
                 victims_still_present = any(
-                    (str(p.metadata.namespace), str(p.metadata.name)) in victim_keys
+                    p.metadata is not None
+                    and (str(p.metadata.namespace), str(p.metadata.name)) in victim_keys
                     for p in node_pods
                 )
                 if not victims_still_present and placement.capacity_reason(node_obj, critical_pod, node_pods) is None:
@@ -529,7 +535,7 @@ class KubeSpotReclaimer:
         now_ts = time.monotonic()
 
         for pod in all_pods:
-            if not is_critical_pending_pod(pod, self.cfg.scheduler_name):
+            if not is_critical_pending_pod(pod, self.cfg.scheduler_name) or pod.metadata is None:
                 continue
             key = f"{pod.metadata.namespace}/{pod.metadata.name}"
             if now_ts - self._recent_attempts.get(key, -1e9) < self.cooldown_seconds:

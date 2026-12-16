@@ -304,6 +304,11 @@ class ForecastEngine:
         now = datetime.now(UTC)
         target_at = now + timedelta(seconds=settings.forecast_horizon_seconds)
 
+        baseline_block: dict[str, float] = {
+            "predicted_cpu_5m": round(base_cpu, 2),
+            "predicted_memory_5m": round(base_mem, 2),
+            "suitability_score": round(suitability_score(base_cpu, ram_avail_mb, pod_count), 2),
+        }
         result = {
             "node_name": node_name,
             "model": model_used,
@@ -319,11 +324,7 @@ class ForecastEngine:
             "pod_count": pod_count,
             "suitability_score": round(score, 2),
             "target_at": target_at.isoformat(),
-            "baseline": {
-                "predicted_cpu_5m": round(base_cpu, 2),
-                "predicted_memory_5m": round(base_mem, 2),
-                "suitability_score": round(suitability_score(base_cpu, ram_avail_mb, pod_count), 2),
-            },
+            "baseline": baseline_block,
         }
 
         if record:
@@ -354,8 +355,8 @@ class ForecastEngine:
                     "model_name": model_used,
                     "predicted_cpu_pct": result["predicted_cpu_5m"],
                     "predicted_memory_pct": result["predicted_memory_5m"],
-                    "baseline_cpu_pct": result["baseline"]["predicted_cpu_5m"],
-                    "baseline_memory_pct": result["baseline"]["predicted_memory_5m"],
+                    "baseline_cpu_pct": baseline_block["predicted_cpu_5m"],
+                    "baseline_memory_pct": baseline_block["predicted_memory_5m"],
                     "source": source,
                 }
             )
@@ -399,6 +400,8 @@ class ForecastEngine:
                 continue
 
             act_cpu = actual["cpu_pct"]
+            if act_cpu is None:
+                continue
             act_mem = actual.get("memory_pct")
             for model_name, pred_cpu, pred_mem in (
                 (item["model_name"], item["predicted_cpu_pct"], item["predicted_memory_pct"]),

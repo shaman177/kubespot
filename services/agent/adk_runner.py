@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from typing import Any
+from typing import Any, cast
 
 from kubespot_common.config import settings
 from kubespot_common.http import request_json
@@ -42,7 +42,7 @@ def build_adk_agent() -> Any:
         model=settings.gemini_model,
         description="Explains KubeSpot scheduling/reclamation decisions and proposes safety-validated actions.",
         instruction=AGENT_INSTRUCTION,
-        tools=ALLOWED_TOOLS,
+        tools=cast(list[Any], ALLOWED_TOOLS),
     )
 
 
@@ -67,7 +67,7 @@ async def _run_adk_async(prompt: str) -> str | None:
         async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
             if event.is_final_response() and event.content and event.content.parts:
                 final_text = "\n".join(
-                    p.text for p in event.content.parts if getattr(p, "text", None)
+                    str(p.text) for p in event.content.parts if getattr(p, "text", None)
                 ).strip()
         return final_text or None
     except Exception:  # noqa: BLE001
@@ -192,6 +192,21 @@ def deterministic_fallback_explain(
     }
 
 
+async def _run_adk_once_isolated(prompt: str, timeout_seconds: float) -> str | None:
+    """Run ADK in a worker thread so sync tool HTTP calls never deadlock the API event loop."""
+
+    def _thread_main() -> str | None:
+        async def _bounded() -> str | None:
+            return await asyncio.wait_for(_run_adk_async(prompt), timeout=timeout_seconds)
+
+        return asyncio.run(_bounded())
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_thread_main), timeout=timeout_seconds + 2.0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _run_adk_with_retry(
     prompt: str,
     *,
@@ -199,21 +214,35 @@ async def _run_adk_with_retry(
     max_attempts: int = 2,
 ) -> str | None:
     for attempt in range(max_attempts):
-        task = asyncio.create_task(_run_adk_async(prompt))
-        try:
-            done, _pending = await asyncio.wait({task}, timeout=timeout_seconds)
-            if task in done:
-                ans = task.result()
-                if ans:
-                    return ans
-            else:
-                task.cancel()
-        except Exception:  # noqa: BLE001
-            if not task.done():
-                task.cancel()
+        ans = await _run_adk_once_isolated(prompt, timeout_seconds)
+        if ans:
+            return ans
         if attempt + 1 < max_attempts:
             continue
     return None
+
+
+def _lookup_matched_decisions(question: str, decision_id: str | None) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    if decision_id:
+        ok_d, _, d_body = request_json(
+            "GET",
+            settings.backend_url.rstrip("/") + f"/api/v1/decisions/{decision_id}",
+            timeout=2.5,
+            retries=0,
+        )
+        if ok_d and isinstance(d_body, dict) and d_body.get("decision_id"):
+            matched = [d_body]
+    if not matched:
+        ok_dl, _, dl_body = request_json(
+            "GET",
+            settings.backend_url.rstrip("/") + "/api/v1/decisions?limit=25",
+            timeout=2.5,
+            retries=0,
+        )
+        all_decs = list(dl_body.get("decisions") or []) if ok_dl and isinstance(dl_body, dict) else []
+        matched = match_decisions_for_question(question, all_decs)
+    return matched
 
 
 async def answer_question(
@@ -225,15 +254,35 @@ async def answer_question(
 ) -> dict[str, Any]:
     """Answer via Google ADK (bounded + 1 retry), else RAG/Ollama, else deterministic template. Never 503."""
     if backend in (None, "auto", "gemini") and os.environ.get("GEMINI_API_KEY"):
-        prompt = question if not decision_id else f"Decision ID context: {decision_id}\n\nQuestion: {question}"
+        matched_decisions = await asyncio.to_thread(_lookup_matched_decisions, question, decision_id)
+        decision_ctx = "\n".join(summarize_decision_record(d) for d in matched_decisions)
+        prompt = question
+        if decision_ctx:
+            prompt = f"Structured decision records:\n{decision_ctx}\n\nQuestion: {question}"
+        elif decision_id:
+            prompt = f"Decision ID context: {decision_id}\n\nQuestion: {question}"
+
         adk_answer = await _run_adk_with_retry(prompt, timeout_seconds=adk_timeout_seconds, max_attempts=2)
         if adk_answer:
             metrics = await asyncio.to_thread(get_cluster_metrics)
             policy_res = await asyncio.to_thread(retrieve_scheduling_policy, question)
             chunks = policy_res.get("chunks") or []
+            if matched_decisions and not chunks:
+                chunks = list((policy_res.get("all_candidates") or [])[:2])
+            sources = [
+                {
+                    "source": f"decision:{d['decision_id']}",
+                    "distance": 0.0,
+                    "excerpt": summarize_decision_record(d)[:220],
+                }
+                for d in matched_decisions
+            ] + [
+                {"source": c["source"], "distance": c["distance"], "excerpt": c["content"][:220]}
+                for c in chunks
+            ]
             return {
                 "answer": adk_answer,
-                "sources": [{"source": c["source"], "distance": c["distance"], "excerpt": c["content"][:220]} for c in chunks],
+                "sources": sources,
                 "engine_used": f"adk:{settings.gemini_model}",
                 "tool_calls": [t.__name__ for t in ALLOWED_TOOLS],
                 "live_state": metrics.get("cluster", {}),

@@ -20,7 +20,7 @@ from services.safety.engine import DatabaseEvictionRateStore, SafetyEngine
 
 pytestmark = pytest.mark.postgres
 
-DEFAULT_PG_TEST_URL = "postgresql+psycopg://kubespot:kubespot_dev_password@localhost:5433/kubespot_test"
+DEFAULT_PG_TEST_URL = "postgresql+psycopg://kubespot:kubespot_dev_password@127.0.0.1:5433/kubespot_test"
 
 
 def _pg_url() -> str:
@@ -37,7 +37,12 @@ def _auth_headers(cid: str = "pg-test-corr") -> dict[str, str]:
 @pytest.fixture()
 def pg_api(monkeypatch):
     url = _pg_url()
-    eng = create_engine(url, pool_pre_ping=True, future=True)
+    eng = create_engine(
+        url,
+        pool_pre_ping=True,
+        future=True,
+        connect_args={"connect_timeout": 2},
+    )
     try:
         with eng.connect() as conn:
             conn.execute(text("SELECT 1"))

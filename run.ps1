@@ -157,7 +157,10 @@ function Run-Down {
         }
     }
     if (Get-Command docker -ErrorAction SilentlyContinue) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         docker compose -f (Join-Path $Root "docker-compose.yml") down --remove-orphans 2>$null | Out-Null
+        $ErrorActionPreference = $prev
     }
     Write-Host "KubeSpot stack torn down." -ForegroundColor Green
 }
@@ -213,6 +216,20 @@ function Run-Up {
     } else {
         kubectl config use-context "kind-$Cluster" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "kubectl config use-context failed" }
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $stoppedContainers = docker ps -a --filter "name=$Cluster-" --filter "status=exited" --format "{{.Names}}" 2>$null
+        if ($stoppedContainers) {
+            Write-Host "Starting stopped kind node containers..."
+            $stoppedContainers | ForEach-Object { docker start $_ | Out-Null }
+        }
+        $kDeadline = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $kDeadline) {
+            kubectl get nodes 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 2
+        }
+        $ErrorActionPreference = $prev
     }
 
     Write-Host "Building container images (ml, backend, controller)..."
@@ -224,7 +241,10 @@ function Run-Up {
     if ($LASTEXITCODE -ne 0) { throw "docker build controller failed" }
 
     Write-Host "Loading images into kind..."
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $workerNodes = ((kubectl get nodes -l "!node-role.kubernetes.io/control-plane" -o jsonpath="{.items[*].metadata.name}" 2>$null) -split "\s+") | Where-Object { $_ }
+    $ErrorActionPreference = $prev
     $nodeArgs = if ($workerNodes.Count -gt 0) { @("--nodes", ($workerNodes -join ",")) } else { @() }
     kind load docker-image kubespot-ml:dev --name $Cluster @nodeArgs
     if ($LASTEXITCODE -ne 0) { throw "kind load ml failed" }
@@ -329,7 +349,10 @@ switch ($Command) {
     "doctor" { exit (Run-Doctor) }
     "up"     { Run-Up }
     "down"   { Run-Down }
-    "test"   { & (Join-Path $Root "scripts\check.ps1") }
+    "test"   {
+        & (Join-Path $Root "scripts\check.ps1")
+        exit $LASTEXITCODE
+    }
     "demo"   {
         Write-Host "Running KubeSpot 4-step demo scenario..." -ForegroundColor Cyan
         $base = "http://localhost:$($Ports.backend)"
@@ -355,5 +378,6 @@ switch ($Command) {
     "e2e"    {
         Write-Host "Running KubeSpot E2E checks..." -ForegroundColor Cyan
         & $Python -m pytest -m e2e -v
+        exit $LASTEXITCODE
     }
 }

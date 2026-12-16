@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 from kubespot_common.config import settings
 from kubespot_common.http import request_json
