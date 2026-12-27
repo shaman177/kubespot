@@ -187,51 +187,7 @@ def test_e2e_deploy_pod_state_sse_decision_and_ask_why(e2e_endpoints):
 
 
 @pytest.mark.e2e
-def test_e2e_full_demo_reclamation_and_no_llm_assistant(e2e_endpoints, monkeypatch):
-    base = e2e_endpoints["backend"]
-    requests.post(f"{base}/api/v1/demo/reset", timeout=35).raise_for_status()
-
-    try:
-        run_resp = requests.post(f"{base}/api/v1/demo/run?wait=true", timeout=90)
-        assert run_resp.status_code == 200
-        demo = run_resp.json()
-        assert demo["status"] == "completed"
-        assert len(demo["batch_placements"]) == 3
-        assert demo["critical_placement"] is not None
-
-        acts = requests.get(f"{base}/api/v1/actions?limit=10", timeout=5).json()["actions"]
-        assert any(
-            a["action_type"] == "reclaim"
-            and a["status"] == "executed"
-            and any(t["step"] == "verified" for t in (a.get("timeline") or []))
-            for a in acts
-        )
-
-        # Verify assistant still explains live cluster state cleanly with LLM & Ollama disabled
-        import asyncio
-        from types import SimpleNamespace
-
-        from services.agent import adk_runner
-        from services.agent import tools as agent_tools
-
-        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        fake_cfg = SimpleNamespace(
-            **{**adk_runner.settings.__dict__, "backend_url": base, "ollama_url": "http://127.0.0.1:9"}
-        )
-        monkeypatch.setattr(adk_runner, "settings", fake_cfg)
-        monkeypatch.setattr(agent_tools, "settings", fake_cfg)
-        res = asyncio.run(
-            adk_runner.answer_question("Why was kubespot-demo-critical-1 placed on its node?")
-        )
-        assert res["engine_used"] == "deterministic_template"
-        assert "kubespot-demo-critical-1" in res["answer"]
-        assert len(res["sources"]) >= 1
-    finally:
-        requests.post(f"{base}/api/v1/demo/reset", timeout=35)
-
-
-@pytest.mark.e2e
-def test_e2e_playwright_single_page_demo(e2e_endpoints):
+def test_e2e_playwright_full_demo_reclamation_and_terminal(e2e_endpoints):
     from playwright.sync_api import sync_playwright
 
     base = e2e_endpoints["backend"]
@@ -254,30 +210,55 @@ def test_e2e_playwright_single_page_demo(e2e_endpoints):
             # Verify no sidebar / single page
             assert page.locator("nav").count() == 0
 
-            # Run demo via UI primary button
+            # Run 7-workload demo via UI primary button (keeps safety rate limit honest: 2 evictions <= 3/300s)
             page.get_by_role("button", name="Run demo").click()
-            page.get_by_text("Step 4/4 complete").wait_for(timeout=75000)
+            page.get_by_text("Step 4/4 complete").wait_for(timeout=140000)
 
-            # Nodes + Chart + Decisions + Reclamation + Comparison + Audit updated
+            demo = requests.get(f"{base}/api/v1/demo/status", timeout=5).json()
+            assert demo["status"] == "completed"
+            assert len(demo["batch_placements"]) == 5
+            assert set(demo["critical_placements"].keys()) == {
+                "api-gateway-prod",
+                "payment-engine-critical",
+            }
+            assert demo["verified_reclaim_actions"] >= 2
+            assert any("cache-warmer-std" in item for item in demo["protected_workloads"])
+
+            acts = requests.get(f"{base}/api/v1/actions?limit=15", timeout=5).json()["actions"]
+            verified_reclaims = [
+                a
+                for a in acts
+                if a["action_type"] == "reclaim"
+                and a["status"] == "executed"
+                and any(t["step"] == "verified" for t in (a.get("timeline") or []))
+            ]
+            assert len(verified_reclaims) >= 2
+
+            term = requests.get(f"{base}/api/v1/terminal?limit=200", timeout=5).json()["events"]
+            cats = {e["category"] for e in term}
+            assert {"WATCH", "FILTER", "SCORE", "SAFETY", "BIND", "RECLAIM", "EVICT", "VERIFY"}.issubset(cats)
+
+            # Nodes + Chart + Decisions + Reclamation + Terminal + Comparison + Audit updated
             assert page.locator("text=kubespot-cluster-worker").first.is_visible()
             assert page.locator("text=Predicted vs actual CPU (%)").is_visible()
             assert page.locator("text=Reclamation timeline").is_visible()
+            assert page.locator("text=Scheduler operations terminal").is_visible()
+            assert page.locator("text=CoreV1Api.create_namespaced_pod_binding").first.is_visible()
             assert page.locator("text=verified").first.is_visible()
             assert page.locator("text=Scheduler comparison").is_visible()
             assert page.locator("text=Export CSV").is_visible()
 
-            # Open decision drawer
-            page.get_by_role("button", name="default/kubespot-demo-critical-1").first.click()
+            # Open decision drawer for one of the critical workloads
+            page.get_by_role("button", name="default/payment-engine-critical").first.click()
             dialog = page.get_by_role("dialog")
             dialog.wait_for(timeout=10000)
             assert "Candidate nodes" in (dialog.text_content() or "")
             page.keyboard.press("Escape")
             dialog.wait_for(state="detached", timeout=5000)
 
-            # Ask Policy Assistant
-            page.get_by_role(
-                "button", name="Why was kubespot-demo-critical-1 placed on its node?"
-            ).click()
+            # Ask Policy Assistant about the placed critical workload
+            page.locator("#ask-why-input").fill("Why was payment-engine-critical placed on its node?")
+            page.get_by_role("button", name="Ask", exact=True).click()
             page.get_by_text("Sources:", exact=True).wait_for(timeout=45000)
 
             # Reset demo cleanly
@@ -286,4 +267,26 @@ def test_e2e_playwright_single_page_demo(e2e_endpoints):
             assert console_errors == []
         finally:
             browser.close()
-            requests.post(f"{base}/api/v1/demo/reset", timeout=20)
+            requests.post(f"{base}/api/v1/demo/reset", timeout=35)
+
+
+@pytest.mark.e2e
+def test_e2e_no_llm_assistant_uses_live_backend_state(e2e_endpoints, monkeypatch):
+    """Verify Policy Assistant still explains live state cleanly with Gemini and Ollama disabled."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from services.agent import adk_runner
+    from services.agent import tools as agent_tools
+
+    base = e2e_endpoints["backend"]
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    fake_cfg = SimpleNamespace(
+        **{**adk_runner.settings.__dict__, "backend_url": base, "ollama_url": "http://127.0.0.1:9"}
+    )
+    monkeypatch.setattr(adk_runner, "settings", fake_cfg)
+    monkeypatch.setattr(agent_tools, "settings", fake_cfg)
+    res = asyncio.run(adk_runner.answer_question("Why was payment-engine-critical placed on its node?"))
+    assert res["engine_used"] == "deterministic_template"
+    assert "payment-engine-critical" in res["answer"]
+    assert len(res["sources"]) >= 1

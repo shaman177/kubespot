@@ -49,6 +49,20 @@ def _serialize_dt(dt: Any) -> str | None:
 @router.get("/nodes")
 def list_nodes(db: DbSession) -> dict[str, Any]:
     nodes = db.scalars(select(Node).order_by(Node.name)).all()
+    active_workloads = db.scalars(
+        select(Workload).where(Workload.phase.notin_(["Succeeded", "Failed"]))
+    ).all()
+    alloc_by_node: dict[str, dict[str, float | int]] = {}
+    for w in active_workloads:
+        if not w.node_name:
+            continue
+        bucket = alloc_by_node.setdefault(
+            w.node_name, {"cpu_cores": 0.0, "memory_mb": 0.0, "pod_count": 0}
+        )
+        bucket["cpu_cores"] = float(bucket["cpu_cores"]) + float(w.cpu_requested_cores or 0.0)
+        bucket["memory_mb"] = float(bucket["memory_mb"]) + float(w.memory_requested_mb or 0.0)
+        bucket["pod_count"] = int(bucket["pod_count"]) + 1
+
     items: list[dict[str, Any]] = []
     for node in nodes:
         latest_metric = db.scalar(
@@ -63,12 +77,16 @@ def list_nodes(db: DbSession) -> dict[str, Any]:
             .order_by(desc(Forecast.created_at), desc(Forecast.id))
             .limit(1)
         )
-        pod_count = db.scalar(
-            select(func.count(Workload.id)).where(
-                Workload.node_name == node.name,
-                Workload.phase.notin_(["Succeeded", "Failed"]),
-            )
+        alloc_bucket = alloc_by_node.get(
+            node.name, {"cpu_cores": 0.0, "memory_mb": 0.0, "pod_count": 0}
         )
+        pod_count = int(alloc_bucket["pod_count"])
+        cpu_alloc = float(node.cpu_allocatable_cores or 0.0)
+        mem_alloc = float(node.memory_allocatable_mb or 0.0)
+        cpu_req = round(float(alloc_bucket["cpu_cores"]), 3)
+        mem_req = round(float(alloc_bucket["memory_mb"]), 1)
+        cpu_req_pct = round((cpu_req / cpu_alloc) * 100.0, 2) if cpu_alloc > 0 else 0.0
+        mem_req_pct = round((mem_req / mem_alloc) * 100.0, 2) if mem_alloc > 0 else 0.0
         items.append(
             {
                 "name": node.name,
@@ -78,11 +96,19 @@ def list_nodes(db: DbSession) -> dict[str, Any]:
                 "status": node.status,
                 "roles": node.roles,
                 "kubelet_version": node.kubelet_version,
-                "cpu_allocatable_cores": node.cpu_allocatable_cores,
-                "memory_allocatable_mb": node.memory_allocatable_mb,
+                "cpu_allocatable_cores": cpu_alloc,
+                "memory_allocatable_mb": mem_alloc,
+                "allocation": {
+                    "cpu_requested_cores": cpu_req,
+                    "cpu_requested_pct": cpu_req_pct,
+                    "cpu_unallocated_cores": round(max(0.0, cpu_alloc - cpu_req), 3),
+                    "memory_requested_mb": mem_req,
+                    "memory_requested_pct": mem_req_pct,
+                    "memory_unallocated_mb": round(max(0.0, mem_alloc - mem_req), 1),
+                },
                 "labels": node.labels,
                 "taints": node.taints,
-                "pod_count": int(pod_count or 0),
+                "pod_count": pod_count,
                 "updated_at": _serialize_dt(node.updated_at),
                 "metrics": (
                     {
@@ -189,7 +215,7 @@ def list_events(
 def list_forecasts(
     db: DbSession,
     node_name: str | None = None,
-    limit: Annotated[int, Query(ge=1, le=1000)] = 120,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 120,
 ) -> dict[str, Any]:
     stmt = select(Forecast).order_by(desc(Forecast.created_at), desc(Forecast.id)).limit(limit)
     if node_name:
@@ -246,19 +272,36 @@ def get_forecast_evaluation(
     db: DbSession,
     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
 ) -> dict[str, Any]:
-    rows = db.scalars(
-        select(ForecastEvaluation)
-        .order_by(desc(ForecastEvaluation.evaluated_at), desc(ForecastEvaluation.id))
-        .limit(limit)
+    total_forecasts = int(db.scalar(select(func.count(Forecast.id))) or 0)
+    total_checks = int(db.scalar(select(func.count(ForecastEvaluation.id))) or 0)
+    real_checks = int(
+        db.scalar(
+            select(func.count(ForecastEvaluation.id)).where(ForecastEvaluation.source != "synthetic")
+        )
+        or 0
+    )
+
+    all_stat_rows = db.execute(
+        select(
+            ForecastEvaluation.model_name,
+            ForecastEvaluation.cpu_abs_error,
+            ForecastEvaluation.memory_abs_error,
+        )
     ).all()
 
     by_model: dict[str, dict[str, list[float]]] = {}
-    for row in rows:
-        bucket = by_model.setdefault(row.model_name, {"cpu_err": [], "mem_err": []})
-        if row.cpu_abs_error is not None:
-            bucket["cpu_err"].append(row.cpu_abs_error)
-        if row.memory_abs_error is not None:
-            bucket["mem_err"].append(row.memory_abs_error)
+    all_cpu_err: list[float] = []
+    all_mem_err: list[float] = []
+    for model_name, cpu_err, mem_err in all_stat_rows:
+        bucket = by_model.setdefault(str(model_name), {"cpu_err": [], "mem_err": []})
+        if cpu_err is not None:
+            val_c = float(cpu_err)
+            bucket["cpu_err"].append(val_c)
+            all_cpu_err.append(val_c)
+        if mem_err is not None:
+            val_m = float(mem_err)
+            bucket["mem_err"].append(val_m)
+            all_mem_err.append(val_m)
 
     models_summary: dict[str, Any] = {}
     for model_name, errs in by_model.items():
@@ -272,13 +315,24 @@ def get_forecast_evaluation(
             "memory_rmse": round(math.sqrt(sum(e * e for e in m) / len(m)), 3) if m else None,
         }
 
-    real_checks = [r for r in rows if r.source != "synthetic"]
-    all_cpu_err = [r.cpu_abs_error for r in rows if r.cpu_abs_error is not None]
-    all_mem_err = [r.memory_abs_error for r in rows if r.memory_abs_error is not None]
+    rows = db.scalars(
+        select(ForecastEvaluation)
+        .order_by(desc(ForecastEvaluation.evaluated_at), desc(ForecastEvaluation.id))
+        .limit(limit)
+    ).all()
+
+    ml_meta: dict[str, Any] = {}
+    ml_models_url = settings.ml_service_url.rstrip("/").removesuffix("/predict") + "/models"
+    ok_ml, _, body_ml = request_json("GET", ml_models_url, timeout=1.5, retries=0)
+    if ok_ml and isinstance(body_ml, dict):
+        ml_meta = body_ml
+
     return {
         "summary": {
-            "total_checks": len(rows),
-            "real_checks": len(real_checks),
+            "total_forecasts": total_forecasts,
+            "total_checks": total_checks,
+            "real_checks": real_checks,
+            "displayed_samples": len(rows),
             "cpu_mae": round(sum(all_cpu_err) / len(all_cpu_err), 3) if all_cpu_err else None,
             "cpu_rmse": (
                 round(math.sqrt(sum(e * e for e in all_cpu_err) / len(all_cpu_err)), 3)
@@ -293,6 +347,7 @@ def get_forecast_evaluation(
             ),
         },
         "models": models_summary,
+        "ml_meta": ml_meta,
         "checks": [
             {
                 "id": r.id,
@@ -312,6 +367,27 @@ def get_forecast_evaluation(
             for r in rows
         ],
     }
+
+
+@router.post("/ml/retrain")
+async def retrain_ml_models() -> dict[str, Any]:
+    """Trigger controlled real-data ML retraining without blocking monitoring/scheduling."""
+    train_url = settings.ml_service_url.rstrip("/").removesuffix("/predict") + "/train"
+    ok, code, body = await asyncio.to_thread(
+        request_json,
+        "POST",
+        train_url,
+        json_body={"use_synthetic_bootstrap": False},
+        timeout=30.0,
+        retries=0,
+    )
+    if not ok or not isinstance(body, dict):
+        return {
+            "status": "ml_unavailable",
+            "status_code": code,
+            "detail": body if isinstance(body, dict) else {"message": "ML service unreachable"},
+        }
+    return body
 
 
 @router.get("/decisions")
@@ -932,10 +1008,10 @@ def cluster_state(db: DbSession) -> dict[str, Any]:
 
 
 @router.post("/demo/run")
-def run_demo(wait: bool = False) -> dict[str, Any]:
+def run_demo(wait: bool = False, load_mode: str = "low") -> dict[str, Any]:
     from backend.app.demo import demo_runner
 
-    return demo_runner.start(wait=wait)
+    return demo_runner.start(wait=wait, load_mode=load_mode)
 
 
 @router.get("/demo/status")
@@ -958,6 +1034,16 @@ def get_safety_rules() -> dict[str, Any]:
 
     eng = get_db_safety_engine()
     return {**eng.rules, "recent_evictions": eng.recent_evictions()}
+
+
+@router.get("/terminal")
+def list_terminal_events(
+    limit: Annotated[int, Query(ge=1, le=300)] = 150,
+    category: str | None = None,
+) -> dict[str, Any]:
+    from backend.app.terminal import terminal_buffer
+
+    return {"events": terminal_buffer.list(limit=limit, category=category)}
 
 
 @router.get("/stream")

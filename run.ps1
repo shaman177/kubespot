@@ -214,8 +214,6 @@ function Run-Up {
         kind create cluster --name $Cluster --config kind-config.yaml --image kindest/node:v1.36.4 --wait 180s
         if ($LASTEXITCODE -ne 0) { throw "kind create cluster failed" }
     } else {
-        kubectl config use-context "kind-$Cluster" | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "kubectl config use-context failed" }
         $prev = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         $stoppedContainers = docker ps -a --filter "name=$Cluster-" --filter "status=exited" --format "{{.Names}}" 2>$null
@@ -223,9 +221,11 @@ function Run-Up {
             Write-Host "Starting stopped kind node containers..."
             $stoppedContainers | ForEach-Object { docker start $_ | Out-Null }
         }
+        kind export kubeconfig --name $Cluster 2>$null | Out-Null
+        kubectl config use-context "kind-$Cluster" 2>$null | Out-Null
         $kDeadline = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $kDeadline) {
-            kubectl get nodes 2>$null | Out-Null
+            kubectl --context "kind-$Cluster" get nodes 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) { break }
             Start-Sleep -Seconds 2
         }
@@ -243,7 +243,8 @@ function Run-Up {
     Write-Host "Loading images into kind..."
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $workerNodes = ((kubectl get nodes -l "!node-role.kubernetes.io/control-plane" -o jsonpath="{.items[*].metadata.name}" 2>$null) -split "\s+") | Where-Object { $_ }
+    kubectl config use-context "kind-$Cluster" 2>$null | Out-Null
+    $workerNodes = ((kubectl --context "kind-$Cluster" get nodes -l "!node-role.kubernetes.io/control-plane" -o jsonpath="{.items[*].metadata.name}" 2>$null) -split "\s+") | Where-Object { $_ }
     $ErrorActionPreference = $prev
     $nodeArgs = if ($workerNodes.Count -gt 0) { @("--nodes", ($workerNodes -join ",")) } else { @() }
     kind load docker-image kubespot-ml:dev --name $Cluster @nodeArgs

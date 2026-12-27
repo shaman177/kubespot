@@ -46,20 +46,20 @@ Wait for 30+ live accuracy checks with `.\run.ps1 up -Warm`. Stop everything wit
 
 ## 3-Minute Demo Script
 
-1. Open `http://localhost:5173`: the top bar shows `Live`, cluster counts (`4/4 nodes`), and module health indicators.
-2. Click **Run demo** (`Step 1/4`): node forecasts (CPU/memory current vs 5m prediction) and spare capacity refresh.
-3. `Step 2/4`: three batch workloads (`5500m` CPU each) are placed across the three workers. Click any decision row to inspect candidates, 5-term scores, filtered nodes, and safety approval in the right-side drawer.
-4. `Step 3/4`: a critical workload (`4000m` CPU) arrives and cannot fit; the Reclamation timeline shows victim ranking, Safety Engine approval, Eviction API call, capacity release verification, and critical pod placement.
-5. In **Policy Assistant**, click `"Why was kubespot-demo-critical-1 placed on its node?"` to inspect the answer, engine badge, live cluster counts, and cited decision/policy sources.
-6. Inspect the **Predicted vs actual** chart (`XGBoost` vs `Baseline` MAE/RMSE, live check count) and the **Scheduler comparison** table (`default-scheduler` vs `KubeSpot`). Click **Reset** to repeat cleanly.
+1. Open `http://localhost:5173`: the top bar shows `Live`, cluster counts (`4/4 nodes`), and module health indicators. The **Cluster nodes** panel separates Kubernetes `CPU req / free` allocations from live Prometheus `CPU act / 5m` utilization and forecasts.
+2. Select `CPU load` (`Low duty cycle`, `Medium duty cycle`, or `Idle (pause)`) and click **Run demo** (`Step 1/4`): sizes the 7 progressive workloads dynamically against actual worker free capacity, existing pods, and 10% safety reservations.
+3. `Step 2/4`: places 3 batch workloads (`etl-nightly-batch` prio 10, `log-compactor-batch` prio 20, `ml-feature-backfill` prio 35) and 2 standard workloads (`report-renderer-std` prio 55, protected `cache-warmer-std` prio 65 with `interruptible=false`). Click any decision row to inspect candidates, `Spread`, Efficiency, and safety verdicts in the right-side drawer.
+4. `Step 3/4`: critical production pods (`api-gateway-prod` prio 95, `payment-engine-critical` prio 100) cannot fit; the Reclamation timeline shows ranked victim selection, `SafetyEngine` approval, `policy/v1` Eviction API execution, verified capacity release (`>= 2` reclamations), and critical placement while `cache-warmer-std` remains untouched.
+5. `Step 4/4` & **Scheduler operations terminal**: inspects remaining safety-approved headroom for cold restart of an interrupted batch pod (`restarted_no_checkpoint`, distinguishing restart from checkpointing), while the live SSE terminal logs `WATCH`, `FILTER`, `SCORE`, `FORECAST`, `SAFETY`, `BIND`, `RECLAIM`, `EVICT`, `VERIFY`, and `RESCHEDULE` events.
+6. In **Policy Assistant**, ask `"Why was payment-engine-critical placed on its node?"` to inspect the answer, engine badge, live cluster counts, and cited decision/policy sources. Inspect **Predicted vs actual CPU (%)** (uncapped DB evaluation count, `Retrain real` chronological XGBoost retraining, adaptive `xgboost` vs `baseline` selection, and requested % line) and **Scheduler comparison**, then click **Reset** cleanly.
 
 ## Verification & Benchmarking
 
 ```powershell
-# Ruff, Mypy (36 core files), Pytest + >=85% core coverage, Frontend lint/tsc/Vitest -> reports/test_report.md
+# Ruff, Mypy (37 core files), Pytest + >=85% core coverage, Frontend lint/tsc/Vitest -> reports/test_report.md
 .\run.ps1 test
 
-# Live Kind E2E tests (pod bind/state/SSE, full demo+reclaim, no-LLM fallback, Playwright UI)
+# Live Kind E2E tests (pod bind/state/SSE, 7-workload Playwright demo+reclaim+terminal, no-LLM fallback)
 .\run.ps1 e2e
 
 # Repeated benchmark comparing default-scheduler vs KubeSpot (3 repeats each) -> reports/evaluation_report.md
@@ -69,7 +69,8 @@ Wait for 30+ live accuracy checks with `.\run.ps1 up -Warm`. Stop everything wit
 ## Troubleshooting & Known Limits
 
 - **Docker daemon stopped:** `.\run.ps1 doctor` detects if Docker is down; start Docker Desktop before `.\run.ps1 up`.
+- **Eviction rate limit across back-to-back demos:** `safety/rules.yaml` limits evictions to `3` per `300s` rolling window. Each 7-workload demo uses `>= 2` evictions, so running another full demo immediately within 5 minutes triggers real `eviction_rate_limit_exceeded` protection until the window rolls over.
 - **LLM unavailable / `GEMINI_API_KEY` absent:** scheduling and reclamation are 100% deterministic and never call an LLM; Policy Assistant gracefully falls back from Google ADK to Ollama or `deterministic_template` without returning HTTP 503.
 - **No-data vs zero telemetry:** if Prometheus is unreachable, node metrics store `null` with `unavailable_reason` and the scheduler/ML layer falls back to Kubernetes allocatable/requested headroom.
-- **Synthetic bootstrap data:** the XGBoost model initializes on synthetic bootstrap telemetry (`source: synthetic`, visibly labelled in the UI) while live cluster uptime accumulates real 5-minute accuracy checks (`source: real`).
+- **Bootstrap vs real-data forecasting:** the XGBoost model initializes on synthetic bootstrap telemetry (`source: synthetic`) and supports live chronological 70/15/15 retraining on PostgreSQL telemetry (`POST /api/v1/ml/retrain` / **Retrain real**). Adaptive model selection evaluates comparable recent checks and selects `baseline` whenever `baseline` achieves lower MAE.
 - **Controller language (`SCHEDULER_LANGUAGE=python`):** the synopsis references a Go scheduler; the demo path uses `controller/` in Python reusing the tested `placement.py` and `scoring.py` modules, while `scheduler-go/` remains in the repository marked **experimental** (the `go` toolchain is not required or installed in this environment).

@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { TerminalEvent } from "../api/client";
 
 export type StreamStatus = "connecting" | "live" | "disconnected";
 
-export function useEventStream() {
+export function useEventStream(onTerminalEvent?: (ev: TerminalEvent) => void) {
   const qc = useQueryClient();
   const [status, setStatus] = useState<StreamStatus>("connecting");
   const [lastEventAt, setLastEventAt] = useState<string | null>(null);
+  const terminalCbRef = useRef(onTerminalEvent);
+  terminalCbRef.current = onTerminalEvent;
 
   useEffect(() => {
     let closed = false;
@@ -41,8 +44,25 @@ export function useEventStream() {
       source.addEventListener("workloads", () => invalidate([["state"]]));
       source.addEventListener("forecast", () => invalidate([["state"], ["forecasts"]]));
       source.addEventListener("evaluation", () => invalidate([["state"], ["evaluation"]]));
-      source.addEventListener("decision", () => invalidate([["state"], ["audit"]]));
-      source.addEventListener("action", () => invalidate([["state"], ["audit"]]));
+      source.addEventListener("decision", () => invalidate([["state"], ["audit"], ["terminal"]]));
+      source.addEventListener("action", () => invalidate([["state"], ["audit"], ["terminal"]]));
+      source.addEventListener("terminal", (msg) => {
+        setLastEventAt(new Date().toISOString());
+        try {
+          const raw = JSON.parse((msg as MessageEvent<string>).data) as
+            | TerminalEvent
+            | { data?: TerminalEvent };
+          const ev =
+            raw && typeof raw === "object" && "data" in raw && raw.data
+              ? raw.data
+              : (raw as TerminalEvent);
+          if (ev && ev.event_id) {
+            terminalCbRef.current?.(ev);
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      });
 
       source.onerror = () => {
         if (closed) return;

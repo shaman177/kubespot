@@ -181,7 +181,13 @@ def compute_weighted_score(
     w_interruption: float = 0.10,
     now: datetime | None = None,
 ) -> dict[str, float]:
-    """Compute synopsis formula: w1*Priority + w2*Deadline + w3*Fairness + w4*Efficiency - w5*InterruptionCost."""
+    """Compute weighted node score: w1*Priority + w2*Deadline + w3*NodeSpread + w4*Efficiency - w5*InterruptionCost.
+
+    Note: Priority and Deadline are workload-level constants across candidate nodes for a single pod;
+    they primarily govern pending queue ordering and reclamation victim protection, whereas NodeSpread
+    (pod-count distribution, stored as ``fairness``), Efficiency (predicted CPU/memory headroom),
+    and InterruptionCost differentiate candidate nodes.
+    """
     prio = pod_priority_score(annotations, labels)
     deadline = pod_deadline_urgency(annotations, labels, now=now)
     fairness = max(0.0, 100.0 - float(pod_count) * 4.0)

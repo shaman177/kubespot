@@ -25,6 +25,15 @@ export interface NodeForecast {
   source: string;
 }
 
+export interface NodeAllocation {
+  cpu_requested_cores: number;
+  cpu_requested_pct: number;
+  cpu_unallocated_cores: number;
+  memory_requested_mb: number;
+  memory_requested_pct: number;
+  memory_unallocated_mb: number;
+}
+
 export interface ClusterNode {
   name: string;
   internal_ip: string | null;
@@ -35,6 +44,7 @@ export interface ClusterNode {
   kubelet_version: string | null;
   cpu_allocatable_cores: number;
   memory_allocatable_mb: number;
+  allocation?: NodeAllocation;
   labels: Record<string, string>;
   pod_count: number;
   updated_at: string;
@@ -120,12 +130,34 @@ export interface ActionRecord {
 }
 
 export interface ForecastEvaluationSummary {
+  total_forecasts?: number;
   total_checks: number;
   real_checks: number;
+  displayed_samples?: number;
   cpu_mae: number | null;
   cpu_rmse: number | null;
   memory_mae: number | null;
   memory_rmse: number | null;
+}
+
+export interface MlSelectionStatus {
+  active_model: string;
+  selection_reason: string;
+  comparable_pairs: number;
+  recent_xgb_cpu_mae: number | null;
+  recent_baseline_cpu_mae: number | null;
+  min_pairs: number;
+  hysteresis_mae_pct: number;
+}
+
+export interface MlModelMeta {
+  model_version?: string;
+  trained_at?: string;
+  dataset?: string;
+  source?: string;
+  split_strategy?: string;
+  eval_sample_count?: number;
+  selection?: MlSelectionStatus;
 }
 
 export interface ForecastCheck {
@@ -142,6 +174,19 @@ export interface ForecastCheck {
   actual_memory_pct: number | null;
   memory_abs_error: number | null;
   source: string;
+}
+
+export interface TerminalEvent {
+  event_id: string;
+  ts: string;
+  category: string;
+  source: string;
+  workload: string;
+  node: string;
+  operation: string;
+  outcome: string;
+  correlation_id: string;
+  message: string;
 }
 
 export interface AuditItem {
@@ -200,8 +245,12 @@ export interface DemoStatus {
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+  load_mode?: string;
   batch_placements: Record<string, string | null>;
-  critical_placement: string | null;
+  critical_placements?: Record<string, string | null>;
+  protected_workloads?: string[];
+  rescheduled_workloads?: Record<string, string | null>;
+  verified_reclaim_actions?: number;
   steps: DemoStepItem[];
 }
 
@@ -267,8 +316,20 @@ export const api = {
           memory_rmse: number | null;
         }
       >;
+      ml_meta?: MlModelMeta;
       checks: ForecastCheck[];
     }>("/api/v1/evaluation"),
+  retrainMl: () =>
+    apiFetch<{
+      status: string;
+      aligned_samples?: number;
+      required_samples?: number;
+      meta?: MlModelMeta;
+    }>("/api/v1/ml/retrain", { method: "POST" }),
+  terminal: (limit = 150, category?: string) =>
+    apiFetch<{ events: TerminalEvent[] }>(
+      `/api/v1/terminal?limit=${limit}${category && category !== "ALL" ? `&category=${encodeURIComponent(category)}` : ""}`
+    ),
   audit: (params: URLSearchParams) =>
     apiFetch<{ total: number; items: AuditItem[] }>(`/api/v1/audit?${params.toString()}`),
   evaluationRuns: () => apiFetch<{ runs: EvaluationRunItem[] }>("/api/v1/evaluation-runs"),
@@ -277,10 +338,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ question, decision_id: decisionId || null }),
     }),
-  demoRun: (wait = false) =>
-    apiFetch<DemoStatus>(`/api/v1/demo/run?wait=${wait ? "true" : "false"}`, {
-      method: "POST",
-    }),
+  demoRun: (wait = false, loadMode = "low") =>
+    apiFetch<DemoStatus>(
+      `/api/v1/demo/run?wait=${wait ? "true" : "false"}&load_mode=${encodeURIComponent(loadMode)}`,
+      { method: "POST" }
+    ),
   demoReset: () =>
     apiFetch<{ status: string; deleted_pods: number; demo: DemoStatus }>("/api/v1/demo/reset", {
       method: "POST",

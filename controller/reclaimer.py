@@ -14,7 +14,7 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 
 import placement
-from controller.scheduler import ControllerStats, _pod_annotations_labels
+from controller.scheduler import ControllerStats, _pod_annotations_labels, emit_terminal_event
 from kubespot_common.config import KubeSpotSettings, settings
 
 LOG = logging.getLogger("kubespot.controller.reclaimer")
@@ -417,6 +417,21 @@ class KubeSpotReclaimer:
             },
             cid,
         )
+        victim_desc = ", ".join(
+            f"{v.namespace}/{v.name}(prio={v.priority},cost={v.cost:.0f})" for v in plan.victims
+        )
+        emit_terminal_event(
+            self.http,
+            self.cfg,
+            category="RECLAIM",
+            source="reclaimer",
+            workload=target_workload,
+            node=plan.target_node,
+            operation="reclaimer.plan_for_pod",
+            outcome="proposed",
+            correlation_id=cid,
+            message=f"Selected victim(s): {victim_desc} on {plan.target_node}",
+        )
 
         approved, code, reason = self._validate_safety(action_id, cid, critical_pod, plan)
         if not approved:
@@ -428,6 +443,18 @@ class KubeSpotReclaimer:
                 reason=reason,
                 step="rejected",
                 detail=reason,
+            )
+            emit_terminal_event(
+                self.http,
+                self.cfg,
+                category="RECLAIM",
+                source="reclaimer",
+                workload=target_workload,
+                node=plan.target_node,
+                operation="POST /internal/v1/safety/validate",
+                outcome=code,
+                correlation_id=cid,
+                message=f"Reclamation rejected: {reason}",
             )
             return {"action_id": action_id, "status": "rejected", "reason_code": code, "reason": reason}
 
@@ -458,6 +485,18 @@ class KubeSpotReclaimer:
                 LOG.info("Checkpointable victim %s/%s marked for graceful eviction", v.namespace, v.name)
             try:
                 self._evict_pod(v)
+                emit_terminal_event(
+                    self.http,
+                    self.cfg,
+                    category="EVICT",
+                    source="reclaimer",
+                    workload=f"{v.namespace}/{v.name}",
+                    node=plan.target_node,
+                    operation="CoreV1Api.create_namespaced_pod_eviction (policy/v1)",
+                    outcome="eviction_accepted",
+                    correlation_id=cid,
+                    message=f"Evicted interruptible workload for {target_workload}",
+                )
             except ApiException as exc:
                 is_pdb = exc.status == 429
                 fail_status = "rejected" if is_pdb else "failed"
@@ -471,6 +510,18 @@ class KubeSpotReclaimer:
                     reason=detail,
                     step=fail_code,
                     detail=detail,
+                )
+                emit_terminal_event(
+                    self.http,
+                    self.cfg,
+                    category="ERROR",
+                    source="reclaimer",
+                    workload=f"{v.namespace}/{v.name}",
+                    node=plan.target_node,
+                    operation="CoreV1Api.create_namespaced_pod_eviction (policy/v1)",
+                    outcome=fail_code,
+                    correlation_id=cid,
+                    message=detail,
                 )
                 return {"action_id": action_id, "status": fail_status, "reason_code": fail_code, "reason": detail}
 
@@ -497,6 +548,18 @@ class KubeSpotReclaimer:
                 step="verify_timeout",
                 detail=verify_msg,
             )
+            emit_terminal_event(
+                self.http,
+                self.cfg,
+                category="ERROR",
+                source="reclaimer",
+                workload=target_workload,
+                node=plan.target_node,
+                operation="reclaimer._verify_capacity_released",
+                outcome="capacity_release_timeout",
+                correlation_id=cid,
+                message=verify_msg,
+            )
             return {
                 "action_id": action_id,
                 "status": "failed",
@@ -512,6 +575,18 @@ class KubeSpotReclaimer:
             reason=verify_msg,
             step="verified",
             detail=verify_msg,
+        )
+        emit_terminal_event(
+            self.http,
+            self.cfg,
+            category="VERIFY",
+            source="reclaimer",
+            workload=target_workload,
+            node=plan.target_node,
+            operation="reclaimer._verify_capacity_released",
+            outcome="capacity_released",
+            correlation_id=cid,
+            message=verify_msg,
         )
         self.stats.reclaims_total += 1
         LOG.info(

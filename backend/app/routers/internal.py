@@ -39,9 +39,11 @@ from backend.app.schemas import (
     MetricBatchIn,
     NodeSyncRequest,
     PolicySyncRequest,
+    TerminalEventIn,
     WorkloadSyncRequest,
 )
 from backend.app.sse import broker
+from backend.app.terminal import terminal_buffer
 from kubespot_common.config import settings
 from kubespot_common.observability import error_payload
 from services.safety.engine import DatabaseEvictionRateStore, SafetyEngine
@@ -577,6 +579,20 @@ def validate_safety_action(payload: dict[str, Any], db: DbSession) -> dict[str, 
         )
     )
     db.commit()
+    workload_meta = req.get("workload") or {}
+    w_label = f"{workload_meta.get('namespace', 'default')}/{workload_meta.get('name', '-')}"
+    terminal_buffer.append(
+        {
+            "category": "SAFETY",
+            "source": "safety-engine",
+            "workload": w_label,
+            "node": str(req.get("target_node") or "-"),
+            "operation": "POST /internal/v1/safety/validate",
+            "outcome": str(result["verdict"]),
+            "correlation_id": cid,
+            "message": f"action={req.get('action_type')} reason_code={result['reason_code']} {result['message']}",
+        }
+    )
     return {"action_id": action_id, "correlation_id": cid, **result}
 
 
@@ -584,3 +600,9 @@ def validate_safety_action(payload: dict[str, Any], db: DbSession) -> dict[str, 
 def reset_safety_evictions() -> dict[str, Any]:
     get_db_safety_engine().reset_window()
     return {"reset": True, "recent_evictions": get_db_safety_engine().recent_evictions()}
+
+
+@router.post("/terminal")
+def ingest_terminal_event(payload: TerminalEventIn) -> dict[str, Any]:
+    stored = terminal_buffer.append(payload.model_dump())
+    return {"accepted": stored is not None, "event": stored}

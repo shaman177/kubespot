@@ -7,14 +7,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-import pandas as pd
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
 from kubespot_common.config import settings
 from kubespot_common.http import request_json
 from kubespot_common.observability import configure_logging, install_service_basics
-from services.ml.forecaster import ForecastEngine, train_models
+from services.ml.forecaster import ForecastEngine, build_real_training_frame, train_models
 
 LOG = configure_logging("ml", settings.log_level)
 engine = ForecastEngine()
@@ -44,6 +43,14 @@ async def _evaluation_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(engine.evaluate_due)
+            ok, _, body = await asyncio.to_thread(
+                request_json,
+                "GET",
+                settings.backend_url.rstrip("/") + "/api/v1/evaluation?limit=200",
+                timeout=3.0,
+            )
+            if ok and isinstance(body, dict) and isinstance(body.get("checks"), list):
+                engine.update_model_selection(body["checks"])
         except Exception as exc:  # noqa: BLE001
             LOG.warning("Forecast evaluation loop failed: %s", exc)
         await asyncio.sleep(15.0)
@@ -89,6 +96,8 @@ def create_app(*, enable_loop: bool = True) -> FastAPI:
             "active_models": ["xgboost", "baseline"],
             "horizon_seconds": settings.forecast_horizon_seconds,
             "min_history_samples": settings.min_history_samples,
+            "min_retrain_samples": settings.min_retrain_samples,
+            "selection": engine.selection_status(),
             **meta,
         }
 
@@ -103,36 +112,22 @@ def create_app(*, enable_loop: bool = True) -> FastAPI:
                 timeout=5.0,
             )
             actuals = body.get("actuals", []) if ok and isinstance(body, dict) else []
-            rows = []
-            for idx in range(len(actuals) - 1):
-                cur = actuals[idx]
-                nxt = actuals[idx + 1]
-                if cur.get("cpu_pct") is None or nxt.get("cpu_pct") is None:
-                    continue
-                cpu_now = float(cur["cpu_pct"])
-                cpu_1m = float(cur.get("cpu_1m_ago_pct") or cpu_now)
-                cpu_5m = float(cur.get("cpu_5m_avg_pct") or cpu_now)
-                mem_now = float(cur.get("memory_pct") or 30.0)
-                rows.append(
-                    {
-                        "cpu_now": cpu_now,
-                        "cpu_1m_ago": cpu_1m,
-                        "cpu_5m_avg": cpu_5m,
-                        "cpu_slope": cpu_now - cpu_1m,
-                        "ram_avail_mb": float(cur.get("ram_avail_mb") or 4096.0),
-                        "pod_count": float(cur.get("pod_count") or 1),
-                        "memory_now_pct": mem_now,
-                        "memory_5m_avg_pct": mem_now,
-                        "future_cpu_5m": float(nxt["cpu_pct"]),
-                        "future_memory_5m": float(nxt.get("memory_pct") or mem_now),
-                    }
-                )
-            if len(rows) >= 30:
-                frame = pd.DataFrame(rows)
-                source = "real"
+            frame = build_real_training_frame(
+                actuals,
+                horizon_seconds=settings.forecast_horizon_seconds,
+            )
+            if len(frame) < settings.min_retrain_samples:
+                return {
+                    "status": "insufficient_samples",
+                    "aligned_samples": int(len(frame)),
+                    "required_samples": settings.min_retrain_samples,
+                    "meta": engine.meta(),
+                    "selection": engine.selection_status(),
+                }
+            source = "real"
         meta = train_models(frame, source=source)
         engine.reload()
-        return {"status": "trained", "meta": meta}
+        return {"status": "trained", "meta": meta, "selection": engine.selection_status()}
 
     @app.get("/evaluation")
     def evaluation() -> dict[str, Any]:

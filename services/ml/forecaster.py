@@ -106,6 +106,108 @@ def generate_synthetic_multimetric(
     )
 
 
+def _parse_ts(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def build_real_training_frame(
+    actuals: list[dict[str, Any]],
+    *,
+    horizon_seconds: int = 300,
+    tolerance_seconds: int = 90,
+) -> pd.DataFrame:
+    """Pair real chronological telemetry samples per node into leak-free horizon targets."""
+    by_node: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
+    for row in actuals:
+        if row.get("cpu_pct") is None:
+            continue
+        node = str(row.get("node_name") or "").strip()
+        ts = _parse_ts(row.get("ts"))
+        if not node or ts is None:
+            continue
+        by_node.setdefault(node, []).append((ts, row))
+
+    aligned_rows: list[dict[str, Any]] = []
+    for _node, series in by_node.items():
+        series.sort(key=lambda item: item[0])
+        for i, (t_cur, cur) in enumerate(series):
+            target_ts = t_cur + timedelta(seconds=horizon_seconds)
+            best_future: dict[str, Any] | None = None
+            best_diff = float(tolerance_seconds) + 1.0
+            for j in range(i + 1, len(series)):
+                t_fut, fut = series[j]
+                delta = (t_fut - target_ts).total_seconds()
+                if delta > tolerance_seconds:
+                    break
+                if abs(delta) <= tolerance_seconds and abs(delta) < best_diff:
+                    best_diff = abs(delta)
+                    best_future = fut
+            if best_future is None:
+                continue
+
+            cpu_now = float(cur["cpu_pct"])
+            # Look back ~60s on real series if cpu_1m_ago_pct missing
+            cpu_1m = cur.get("cpu_1m_ago_pct")
+            if cpu_1m is None:
+                for k in range(i - 1, -1, -1):
+                    dt_back = (t_cur - series[k][0]).total_seconds()
+                    if 30.0 <= dt_back <= 120.0:
+                        cpu_1m = series[k][1].get("cpu_pct")
+                        break
+            cpu_1m_val = float(cpu_1m if cpu_1m is not None else cpu_now)
+            raw_5m = cur.get("cpu_5m_avg_pct")
+            cpu_5m_val = float(raw_5m) if raw_5m is not None else cpu_now
+            raw_ram = cur.get("ram_avail_mb")
+            ram_avail = float(raw_ram) if raw_ram is not None else 4096.0
+            raw_pods = cur.get("pod_count")
+            pod_count = int(raw_pods) if raw_pods is not None else 1
+            raw_mem = cur.get("memory_pct")
+            mem_now = float(raw_mem) if raw_mem is not None else 30.0
+            raw_mem_5m = cur.get("memory_5m_avg_pct")
+            mem_5m = float(raw_mem_5m) if raw_mem_5m is not None else mem_now
+            raw_fut_mem = best_future.get("memory_pct")
+            fut_mem = float(raw_fut_mem) if raw_fut_mem is not None else mem_now
+
+            feat = build_features(
+                cpu_now=cpu_now,
+                cpu_1m_ago=cpu_1m_val,
+                cpu_5m_avg=cpu_5m_val,
+                ram_avail_mb=ram_avail,
+                pod_count=pod_count,
+            )
+            aligned_rows.append(
+                {
+                    "ts": t_cur.isoformat(),
+                    "cpu_now": feat[0],
+                    "cpu_1m_ago": feat[1],
+                    "cpu_5m_avg": feat[2],
+                    "cpu_slope": feat[3],
+                    "ram_avail_mb": feat[4],
+                    "pod_count": feat[5],
+                    "memory_now_pct": mem_now,
+                    "memory_5m_avg_pct": mem_5m,
+                    "future_cpu_5m": float(best_future["cpu_pct"]),
+                    "future_memory_5m": fut_mem,
+                }
+            )
+
+    if not aligned_rows:
+        return pd.DataFrame(
+            columns=["ts", *FEATURE_NAMES, "memory_now_pct", "memory_5m_avg_pct", "future_cpu_5m", "future_memory_5m"]
+        )
+    frame = pd.DataFrame(aligned_rows)
+    frame = frame.sort_values("ts").reset_index(drop=True)
+    return frame
+
+
 def _eval_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
     return {
         "mae": round(float(mean_absolute_error(y_true, y_pred)), 4),
@@ -121,17 +223,42 @@ def train_models(
     cpu_model_path: Path | None = None,
     mem_model_path: Path | None = None,
     meta_path: Path | None = None,
+    chronological: bool | None = None,
 ) -> dict[str, Any]:
     """Train CPU and memory XGBoost models and compute baseline vs XGBoost metrics."""
     if frame is None:
         frame = generate_synthetic_multimetric()
         source = "synthetic"
 
+    use_chrono = (source != "synthetic") if chronological is None else chronological
+    if use_chrono and "ts" in frame.columns:
+        frame = frame.sort_values("ts").reset_index(drop=True)
+
     x_cpu = frame[FEATURE_NAMES]
     y_cpu = frame["future_cpu_5m"]
-    xc_train, xc_test, yc_train, yc_test = train_test_split(
-        x_cpu, y_cpu, test_size=0.2, random_state=42
-    )
+    x_mem = frame[list(MEM_FEATURES)]
+    y_mem = frame["future_memory_5m"]
+
+    if use_chrono:
+        n = len(frame)
+        train_end = max(1, int(n * 0.70))
+        val_end = max(train_end + 1, int(n * 0.85))
+        if val_end >= n:
+            train_end = max(1, int(n * 0.80))
+            val_end = train_end
+        xc_train, yc_train = x_cpu.iloc[:train_end], y_cpu.iloc[:train_end]
+        xc_val, yc_val = x_cpu.iloc[train_end:val_end], y_cpu.iloc[train_end:val_end]
+        xc_test, yc_test = x_cpu.iloc[val_end:], y_cpu.iloc[val_end:]
+        xm_train, ym_train = x_mem.iloc[:train_end], y_mem.iloc[:train_end]
+        xm_test, ym_test = x_mem.iloc[val_end:], y_mem.iloc[val_end:]
+    else:
+        xc_train, xc_test, yc_train, yc_test = train_test_split(
+            x_cpu, y_cpu, test_size=0.2, random_state=42
+        )
+        xc_val, yc_val = xc_test, yc_test
+        xm_train, xm_test, ym_train, ym_test = train_test_split(
+            x_mem, y_mem, test_size=0.2, random_state=42
+        )
 
     cpu_model = XGBRegressor(
         n_estimators=150,
@@ -147,12 +274,6 @@ def train_models(
             baseline_predict_cpu(row.cpu_now, row.cpu_1m_ago, row.cpu_5m_avg)
             for row in xc_test.itertuples()
         ]
-    )
-
-    x_mem = frame[list(MEM_FEATURES)]
-    y_mem = frame["future_memory_5m"]
-    xm_train, xm_test, ym_train, ym_test = train_test_split(
-        x_mem, y_mem, test_size=0.2, random_state=42
     )
 
     mem_model = XGBRegressor(
@@ -186,18 +307,25 @@ def train_models(
     cpu_base_metrics = _eval_metrics(yc_test.to_numpy(), cpu_base_pred)
     mem_xgb_metrics = _eval_metrics(ym_test.to_numpy(), mem_xgb_pred)
     mem_base_metrics = _eval_metrics(ym_test.to_numpy(), mem_base_pred)
+    val_metrics = _eval_metrics(yc_val.to_numpy(), cpu_model.predict(xc_val)) if len(xc_val) > 0 else cpu_xgb_metrics
 
+    model_ver = f"xgboost-real-{datetime.now(UTC).strftime('%Y%m%d%H%M')}" if source == "real" else "xgboost-v2"
     meta = {
-        "model_version": "xgboost-v2",
+        "model_version": model_ver,
         "trained_at": datetime.now(UTC).isoformat(),
         "dataset": source,
         "source": source,
+        "split_strategy": "chronological_70_15_15" if use_chrono else "random_80_20",
         "rows": int(len(frame)),
+        "train_rows": int(len(xc_train)),
+        "val_rows": int(len(xc_val)),
+        "eval_sample_count": int(len(xc_test)),
         "features": list(FEATURE_NAMES),
         "memory_features": list(MEM_FEATURES),
         "target": "future_cpu_5m,future_memory_5m",
         "rmse_cpu_percent": cpu_xgb_metrics["rmse"],
         "r2": cpu_xgb_metrics["r2"],
+        "validation_cpu": val_metrics,
         "held_out": {
             "cpu": {"xgboost": cpu_xgb_metrics, "baseline": cpu_base_metrics},
             "memory": {"xgboost": mem_xgb_metrics, "baseline": mem_base_metrics},
@@ -208,13 +336,19 @@ def train_models(
 
 
 class ForecastEngine:
-    """Manages loaded CPU/memory models, predictions, fallback, and accuracy evaluation."""
+    """Manages loaded CPU/memory models, adaptive selection, fallback, and accuracy evaluation."""
 
     def __init__(self) -> None:
         self._cpu_model: Any = None
         self._mem_model: Any = None
         self._meta: dict[str, Any] = {}
         self.pending_forecasts: list[dict[str, Any]] = []
+        self.active_model: str = "xgboost"
+        self.selection_reason: str = "bootstrap default (insufficient comparable checks)"
+        self.comparable_pairs: int = 0
+        self.recent_xgb_cpu_mae: float | None = None
+        self.recent_baseline_cpu_mae: float | None = None
+        self._last_switch_at: datetime | None = None
 
     def ensure_loaded(self) -> None:
         if self._cpu_model is None and settings.model_path.exists():
@@ -268,14 +402,9 @@ class ForecastEngine:
             history_count is not None and int(history_count) < settings.min_history_samples
         )
         models_missing = self._cpu_model is None
-
-        if insufficient_history or models_missing:
-            pred_cpu = base_cpu
-            pred_mem = base_mem
-            model_used = "fallback"
-            model_version = "fallback-insufficient-history" if insufficient_history else "fallback-no-model"
-            source = "fallback"
-        else:
+        xgb_cpu = base_cpu
+        xgb_mem = base_mem
+        if not models_missing:
             cpu_row = np.array(
                 [
                     build_features(
@@ -287,15 +416,29 @@ class ForecastEngine:
                     )
                 ]
             )
-            pred_cpu = clamp_cpu(float(self._cpu_model.predict(cpu_row)[0]))
+            xgb_cpu = clamp_cpu(float(self._cpu_model.predict(cpu_row)[0]))
             if self._mem_model is not None:
                 mem_row = np.array([[mem_now_pct, mem_5m_avg_pct, cpu_now, float(pod_count)]])
-                pred_mem = clamp_cpu(float(self._mem_model.predict(mem_row)[0]))
-            else:
-                pred_mem = base_mem
+                xgb_mem = clamp_cpu(float(self._mem_model.predict(mem_row)[0]))
+
+        if insufficient_history or models_missing:
+            pred_cpu = base_cpu
+            pred_mem = base_mem
+            model_used = "fallback"
+            model_version = "fallback-insufficient-history" if insufficient_history else "fallback-no-model"
+            source = "fallback"
+        elif self.active_model == "baseline":
+            pred_cpu = base_cpu
+            pred_mem = base_mem
+            model_used = "baseline"
+            model_version = "baseline-damped-ma"
+            source = "real"
+        else:
+            pred_cpu = xgb_cpu
+            pred_mem = xgb_mem
             model_used = "xgboost"
             model_version = str(self._meta.get("model_version", "xgboost-v2"))
-            source = str(self._meta.get("source") or self._meta.get("dataset") or "real")
+            source = str(self._meta.get("source") or self._meta.get("dataset") or "synthetic")
 
         spare_cpu_pct = round(max(0.0, 100.0 - pred_cpu), 2)
         spare_memory_mb = round(max(0.0, alloc_mem_mb * (1.0 - pred_mem / 100.0)), 1)
@@ -353,6 +496,9 @@ class ForecastEngine:
                     "node_name": node_name,
                     "target_at": target_at,
                     "model_name": model_used,
+                    "xgb_available": not models_missing,
+                    "xgb_cpu_pct": round(xgb_cpu, 2),
+                    "xgb_memory_pct": round(xgb_mem, 2),
                     "predicted_cpu_pct": result["predicted_cpu_5m"],
                     "predicted_memory_pct": result["predicted_memory_5m"],
                     "baseline_cpu_pct": baseline_block["predicted_cpu_5m"],
@@ -361,6 +507,104 @@ class ForecastEngine:
                 }
             )
         return result
+
+    def selection_status(self) -> dict[str, Any]:
+        return {
+            "active_model": self.active_model,
+            "selection_reason": self.selection_reason,
+            "comparable_pairs": self.comparable_pairs,
+            "recent_xgb_cpu_mae": self.recent_xgb_cpu_mae,
+            "recent_baseline_cpu_mae": self.recent_baseline_cpu_mae,
+            "min_pairs": settings.model_select_min_pairs,
+            "hysteresis_mae_pct": settings.model_select_hysteresis,
+        }
+
+    def update_model_selection(
+        self,
+        checks: list[dict[str, Any]],
+        *,
+        now: datetime | None = None,
+        min_pairs: int | None = None,
+        hysteresis: float | None = None,
+        cooldown_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Select between xgboost and baseline using paired recent checks with hysteresis + cooldown."""
+        now_dt = now or datetime.now(UTC)
+        req_pairs = min_pairs if min_pairs is not None else settings.model_select_min_pairs
+        margin = hysteresis if hysteresis is not None else settings.model_select_hysteresis
+        cooldown = (
+            cooldown_seconds
+            if cooldown_seconds is not None
+            else settings.model_select_cooldown_seconds
+        )
+
+        # Pair checks by (node_name, target_at) so both models are judged on identical windows
+        paired: dict[tuple[str, str], dict[str, float]] = {}
+        for row in checks:
+            if row.get("cpu_abs_error") is None:
+                continue
+            m = str(row.get("model_name") or "")
+            if m not in ("xgboost", "baseline"):
+                continue
+            key = (str(row.get("node_name") or ""), str(row.get("target_at") or ""))
+            paired.setdefault(key, {})[m] = float(row["cpu_abs_error"])
+
+        xgb_errs: list[float] = []
+        base_errs: list[float] = []
+        for entry in paired.values():
+            if "xgboost" in entry and "baseline" in entry:
+                xgb_errs.append(entry["xgboost"])
+                base_errs.append(entry["baseline"])
+
+        self.comparable_pairs = len(xgb_errs)
+        if self.comparable_pairs < req_pairs:
+            self.recent_xgb_cpu_mae = (
+                round(sum(xgb_errs) / len(xgb_errs), 3) if xgb_errs else None
+            )
+            self.recent_baseline_cpu_mae = (
+                round(sum(base_errs) / len(base_errs), 3) if base_errs else None
+            )
+            self.selection_reason = (
+                f"keeping {self.active_model}: {self.comparable_pairs}/{req_pairs} comparable pairs"
+            )
+            return self.selection_status()
+
+        xgb_mae = round(sum(xgb_errs) / len(xgb_errs), 3)
+        base_mae = round(sum(base_errs) / len(base_errs), 3)
+        self.recent_xgb_cpu_mae = xgb_mae
+        self.recent_baseline_cpu_mae = base_mae
+
+        in_cooldown = (
+            self._last_switch_at is not None
+            and (now_dt - self._last_switch_at).total_seconds() < cooldown
+        )
+        if self.active_model == "xgboost" and (base_mae + margin) < xgb_mae:
+            if in_cooldown:
+                self.selection_reason = (
+                    f"baseline ahead ({base_mae}% vs {xgb_mae}%) but cooldown active"
+                )
+            else:
+                self.active_model = "baseline"
+                self._last_switch_at = now_dt
+                self.selection_reason = (
+                    f"switched to baseline: MAE {base_mae}% beats xgboost {xgb_mae}% by > {margin}%"
+                )
+        elif self.active_model == "baseline" and (xgb_mae + margin) < base_mae:
+            if in_cooldown:
+                self.selection_reason = (
+                    f"xgboost ahead ({xgb_mae}% vs {base_mae}%) but cooldown active"
+                )
+            else:
+                self.active_model = "xgboost"
+                self._last_switch_at = now_dt
+                self.selection_reason = (
+                    f"switched to xgboost: MAE {xgb_mae}% beats baseline {base_mae}% by > {margin}%"
+                )
+        else:
+            self.selection_reason = (
+                f"keeping {self.active_model}: xgboost MAE {xgb_mae}% vs baseline MAE {base_mae}% (margin {margin}%)"
+            )
+        return self.selection_status()
 
     def evaluate_due(
         self,
@@ -403,10 +647,20 @@ class ForecastEngine:
             if act_cpu is None:
                 continue
             act_mem = actual.get("memory_pct")
-            for model_name, pred_cpu, pred_mem in (
-                (item["model_name"], item["predicted_cpu_pct"], item["predicted_memory_pct"]),
-                ("baseline", item["baseline_cpu_pct"], item["baseline_memory_pct"]),
-            ):
+            pairs: list[tuple[str, float, float | None]] = []
+            if item.get("xgb_available", True) and item["model_name"] != "fallback":
+                pairs.append(
+                    (
+                        "xgboost",
+                        float(item.get("xgb_cpu_pct", item["predicted_cpu_pct"])),
+                        item.get("xgb_memory_pct", item["predicted_memory_pct"]),
+                    )
+                )
+            elif item["model_name"] == "fallback":
+                pairs.append(("fallback", item["predicted_cpu_pct"], item["predicted_memory_pct"]))
+            pairs.append(("baseline", item["baseline_cpu_pct"], item["baseline_memory_pct"]))
+
+            for model_name, pred_cpu, pred_mem in pairs:
                 post_internal(
                     "/internal/v1/forecast-evaluations",
                     {

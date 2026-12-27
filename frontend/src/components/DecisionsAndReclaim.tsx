@@ -28,14 +28,14 @@ export function DecisionsAndReclaim({
           <EmptyState message="No decisions yet. Deploy a pod with schedulerName kubespot-scheduler or click Run demo." />
         ) : (
           <div className="max-h-[340px] overflow-auto">
-            <table className="w-full border-collapse text-left text-[13px]">
-              <thead className="sticky top-0 border-b border-border bg-surface text-[12px] text-text-3">
+            <table className="w-full border-collapse text-left text-[12px]">
+              <thead className="sticky top-0 border-b border-border bg-surface text-[11px] text-text-3">
                 <tr>
-                  <th className="py-2 pr-2 font-semibold">Pod</th>
-                  <th className="py-2 pr-2 font-semibold">Selected node</th>
-                  <th className="py-2 pr-2 font-semibold">Mode</th>
-                  <th className="py-2 pr-2 text-right font-semibold">Score</th>
-                  <th className="py-2 pr-2 font-semibold">Status</th>
+                  <th className="py-2 pr-1.5 font-semibold">Pod</th>
+                  <th className="py-2 pr-1.5 font-semibold">Selected node</th>
+                  <th className="py-2 pr-1.5 font-semibold">Mode</th>
+                  <th className="py-2 pr-1.5 text-right font-semibold">Score</th>
+                  <th className="py-2 pr-1.5 font-semibold">Status</th>
                   <th className="py-2 text-right font-semibold">When</th>
                 </tr>
               </thead>
@@ -50,7 +50,7 @@ export function DecisionsAndReclaim({
                         isSelected ? "bg-accent-soft" : ""
                       }`}
                     >
-                      <td className="max-w-[180px] py-1.5 pr-2">
+                      <td className="max-w-[155px] py-1.5 pr-1.5">
                         <button
                           type="button"
                           onClick={(e) => {
@@ -64,12 +64,12 @@ export function DecisionsAndReclaim({
                         </button>
                       </td>
                       <td
-                        className="font-mono-id max-w-[160px] truncate py-1.5 pr-2 text-text"
+                        className="font-mono-id max-w-[140px] truncate py-1.5 pr-1.5 text-text"
                         title={d.selected_node || "unassigned"}
                       >
                         {d.selected_node || "—"}
                       </td>
-                      <td className="py-1.5 pr-2 whitespace-nowrap">
+                      <td className="py-1.5 pr-1.5 whitespace-nowrap">
                         <StatusBadge
                           label={d.scoring_mode}
                           tooltip={

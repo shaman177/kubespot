@@ -54,6 +54,49 @@ def _pod_annotations_labels(pod: Any) -> tuple[dict[str, str], dict[str, str]]:
     return dict(getattr(meta, "annotations", None) or {}), dict(getattr(meta, "labels", None) or {})
 
 
+def emit_terminal_event(
+    http: requests.Session,
+    cfg: KubeSpotSettings,
+    *,
+    category: str,
+    source: str,
+    workload: str,
+    node: str,
+    operation: str,
+    outcome: str,
+    correlation_id: str,
+    message: str,
+    event_id: str | None = None,
+) -> None:
+    """Post a structured real-operation event to Backend /internal/v1/terminal."""
+    url = cfg.backend_url.rstrip("/") + "/internal/v1/terminal"
+    payload = {
+        "event_id": event_id or f"term-{uuid.uuid4().hex[:12]}",
+        "ts": datetime.now(UTC).isoformat(),
+        "category": category,
+        "source": source,
+        "workload": workload,
+        "node": node,
+        "operation": operation,
+        "outcome": outcome,
+        "correlation_id": correlation_id,
+        "message": message,
+    }
+    try:
+        http.post(
+            url,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {cfg.internal_token}",
+                "X-Correlation-ID": correlation_id,
+                "Content-Type": "application/json",
+            },
+            timeout=min(float(cfg.http_timeout), 2.0),
+        )
+    except Exception:  # noqa: BLE001
+        return
+
+
 class ControllerStats:
     """In-memory counters exposed via controller /readyz and /metrics."""
 
@@ -557,6 +600,21 @@ class KubeSpotScheduler:
                 self.stats.decisions_total += 1
                 self.stats.unschedulable_total += 1
                 self._post_decision(record, correlation_id)
+                reasons_summary = ", ".join(
+                    f"{f['node_name']}:{f['reason']}" for f in filtered_out[:3]
+                )
+                emit_terminal_event(
+                    self.http,
+                    self.cfg,
+                    category="FILTER",
+                    source="scheduler",
+                    workload=pod_key,
+                    node="-",
+                    operation="placement.node_filter_reason",
+                    outcome=f"0/{len(nodes)} eligible",
+                    correlation_id=correlation_id,
+                    message=f"Pending capacity check failed ({reasons_summary})",
+                )
             return record
 
         winner, tie_info = scoring.choose_best_node(candidates, self.last_selected)
@@ -564,6 +622,38 @@ class KubeSpotScheduler:
         winning_node = str(winner["node_name"])
         winning_score = float(winner["suitability_score"])
         mode = "ml" if any(c["scoring_mode"] == "ml" for c in candidates) else "fallback"
+
+        emit_terminal_event(
+            self.http,
+            self.cfg,
+            category="FILTER",
+            source="scheduler",
+            workload=pod_key,
+            node=winning_node,
+            operation="placement.node_filter_reason",
+            outcome=f"{len(candidates)}/{len(nodes)} eligible",
+            correlation_id=correlation_id,
+            message=(
+                f"Candidates={[c['node_name'] for c in candidates]}; "
+                f"filtered={len(filtered_out)}"
+            ),
+        )
+        score_summary = " ".join(
+            f"{c['node_name']}:{float(c['suitability_score']):.1f}"
+            for c in sorted(candidates, key=lambda x: -float(x["suitability_score"]))
+        )
+        emit_terminal_event(
+            self.http,
+            self.cfg,
+            category="SCORE",
+            source="scheduler",
+            workload=pod_key,
+            node=winning_node,
+            operation="scoring.compute_weighted_score",
+            outcome=f"winner={winning_node} ({winning_score:.1f})",
+            correlation_id=correlation_id,
+            message=f"mode={mode} tie={tie_info['rule']} scores=[{score_summary}]",
+        )
 
         approved, verdict, safety_reason = self._validate_safety(pod, winner, correlation_id)
         if not approved:
@@ -587,6 +677,18 @@ class KubeSpotScheduler:
                 "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
             }
             self._post_decision(record, correlation_id)
+            emit_terminal_event(
+                self.http,
+                self.cfg,
+                category="ERROR",
+                source="scheduler",
+                workload=pod_key,
+                node=winning_node,
+                operation="POST /internal/v1/safety/validate",
+                outcome="safety_rejected",
+                correlation_id=correlation_id,
+                message=safety_reason,
+            )
             return record
 
         status, bound_node, bind_detail = self._bind_with_retry(pod, winning_node)
@@ -595,8 +697,38 @@ class KubeSpotScheduler:
             self.last_selected[bound_node] = time.time()
             self._unschedulable_attempts.pop(pod_key, None)
             self.stats.scheduled_total += 1
+            ann_map, _lbls = _pod_annotations_labels(pod)
+            is_resched = bool(ann_map.get("kubespot.io/rescheduled-from"))
+            emit_terminal_event(
+                self.http,
+                self.cfg,
+                category="RESCHEDULE" if is_resched else "BIND",
+                source="scheduler",
+                workload=pod_key,
+                node=bound_node,
+                operation="CoreV1Api.create_namespaced_pod_binding",
+                outcome="restarted_no_checkpoint" if is_resched else "bound",
+                correlation_id=correlation_id,
+                message=(
+                    f"{bind_detail} ({ann_map.get('kubespot.io/reschedule-mode', 'cold_restart')}; checkpointing not implemented)"
+                    if is_resched
+                    else f"{bind_detail} (score={winning_score:.1f}, mode={mode})"
+                ),
+            )
         else:
             self.stats.bind_failed_total += 1
+            emit_terminal_event(
+                self.http,
+                self.cfg,
+                category="ERROR",
+                source="scheduler",
+                workload=pod_key,
+                node=winning_node,
+                operation="CoreV1Api.create_namespaced_pod_binding",
+                outcome="bind_failed",
+                correlation_id=correlation_id,
+                message=bind_detail,
+            )
 
         record = {
             "decision_id": decision_id,
@@ -636,17 +768,36 @@ class KubeSpotScheduler:
         if not pending:
             return []
 
-        # Critical workloads first, then higher priority
-        def _sort_key(p: Any) -> tuple[int, float, str]:
+        # Queue ordering: critical class first, then priority, then tighter deadline urgency
+        def _sort_key(p: Any) -> tuple[int, float, float, str]:
             ann, labels = _pod_annotations_labels(p)
             is_crit = str({**labels, **ann}.get("kubespot.io/class") or "").lower() == "critical"
             return (
                 0 if is_crit else 1,
                 -scoring.pod_priority_score(ann, labels),
+                -scoring.pod_deadline_urgency(ann, labels),
                 str(p.metadata.name),
             )
 
         pending.sort(key=_sort_key)
+        watch_cid = f"watch-{uuid.uuid4().hex[:8]}"
+        pod_names_csv = ", ".join(
+            f"{p.metadata.namespace}/{p.metadata.name}"
+            for p in pending[:6]
+            if p.metadata is not None
+        )
+        emit_terminal_event(
+            self.http,
+            self.cfg,
+            category="WATCH",
+            source="scheduler",
+            workload=f"{len(pending)} pending pod(s)",
+            node="-",
+            operation="CoreV1Api.list_pod_for_all_namespaces",
+            outcome="queued",
+            correlation_id=watch_cid,
+            message=f"Pending pods for {self.cfg.scheduler_name}: {pod_names_csv}",
+        )
         prom_snapshot = self.fetch_prometheus_snapshot()
         results: list[dict[str, Any]] = []
         for pod in pending:

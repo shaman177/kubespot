@@ -220,3 +220,16 @@ class AssistantQueryIn(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     decision_id: str | None = None
     backend: str | None = None
+
+
+class TerminalEventIn(BaseModel):
+    event_id: str | None = None
+    ts: str | None = None
+    category: str = "WATCH"
+    source: str = "controller"
+    workload: str = "-"
+    node: str = "-"
+    operation: str = "-"
+    outcome: str = "-"
+    correlation_id: str = "-"
+    message: str = ""

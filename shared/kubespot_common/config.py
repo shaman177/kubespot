@@ -177,6 +177,18 @@ class KubeSpotSettings:
     min_history_samples: int = field(
         default_factory=lambda: int(_env("KUBESPOT_MIN_HISTORY_SAMPLES", "6"))
     )
+    min_retrain_samples: int = field(
+        default_factory=lambda: int(_env("KUBESPOT_MIN_RETRAIN_SAMPLES", "40"))
+    )
+    model_select_min_pairs: int = field(
+        default_factory=lambda: int(_env("KUBESPOT_MODEL_SELECT_MIN_PAIRS", "20"))
+    )
+    model_select_hysteresis: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_MODEL_SELECT_HYSTERESIS", "0.25"))
+    )
+    model_select_cooldown_seconds: float = field(
+        default_factory=lambda: float(_env("KUBESPOT_MODEL_SELECT_COOLDOWN_SECONDS", "180.0"))
+    )
 
     scheduler_name: str = field(
         default_factory=lambda: _env(

@@ -3,14 +3,16 @@ import { DemoStatus } from "../api/client";
 import { ErrorBanner, StatusBadge } from "./ui";
 
 const DEFAULT_STEPS = [
-  { step: 1, name: "forecast_capacity", label: "Forecast & spare capacity", status: "pending" },
-  { step: 2, name: "place_batch", label: "Place 3 batch pods", status: "pending" },
-  { step: 3, name: "reclaim_critical", label: "Reclaim for critical pod", status: "pending" },
-  { step: 4, name: "refresh_accuracy", label: "Update accuracy & comparison", status: "pending" },
+  { step: 1, name: "forecast_capacity", label: "Inspect forecasts & cluster headroom", status: "pending" },
+  { step: 2, name: "place_workloads", label: "Place 5 batch & standard workloads", status: "pending" },
+  { step: 3, name: "reclaim_critical", label: "Reclaim for 2 critical workloads", status: "pending" },
+  { step: 4, name: "reschedule_and_verify", label: "Reschedule batch & verify state", status: "pending" },
 ];
 
 export function DemoStrip({
   demo,
+  loadMode,
+  onLoadModeChange,
   onRun,
   onReset,
   isStarting,
@@ -18,6 +20,8 @@ export function DemoStrip({
   actionError,
 }: {
   demo?: DemoStatus;
+  loadMode: string;
+  onLoadModeChange: (mode: string) => void;
   onRun: () => void;
   onReset: () => void;
   isStarting: boolean;
@@ -28,6 +32,8 @@ export function DemoStrip({
   const isRunning = status === "running" || isStarting;
   const steps = demo?.steps?.length ? demo.steps : DEFAULT_STEPS;
   const message = demo?.message || "Cluster ready. Run demo to start.";
+  const critCount = Object.keys(demo?.critical_placements || {}).length;
+  const reschedCount = Object.keys(demo?.rescheduled_workloads || {}).length;
 
   return (
     <section
@@ -52,11 +58,31 @@ export function DemoStrip({
                       : "unknown"
               }
             />
+            {status === "completed" && (
+              <span className="font-mono-id rounded-sm border border-border bg-surface-2 px-2 py-0.5 text-[11px] text-text-2 tabular-nums">
+                reclaimed: {demo?.verified_reclaim_actions ?? 0} · critical ready: {critCount} · rescheduled: {reschedCount}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-[13px] text-text-2">{message}</p>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <label htmlFor="demo-load-mode" className="text-[12px] text-text-3">
+            CPU load
+          </label>
+          <select
+            id="demo-load-mode"
+            value={loadMode}
+            onChange={(e) => onLoadModeChange(e.target.value)}
+            disabled={isRunning || isResetting}
+            title="Controlled CPU duty cycle inside demo pods (none uses pause container)"
+            className="h-9 rounded-sm border border-border-strong bg-surface px-2.5 text-[12px] text-text disabled:opacity-50"
+          >
+            <option value="low">Low duty cycle</option>
+            <option value="medium">Medium duty cycle</option>
+            <option value="none">Idle (pause)</option>
+          </select>
           <button
             type="button"
             onClick={onReset}

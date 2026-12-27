@@ -150,7 +150,7 @@ export function DecisionDrawer({
                       <th className="px-2 py-2 text-right font-semibold">Pred 5m</th>
                       <th className="px-2 py-2 text-right font-semibold">Avail Mi</th>
                       <th className="px-2 py-2 text-right font-semibold">Eff</th>
-                      <th className="px-2 py-2 text-right font-semibold">Fair</th>
+                      <th className="px-2 py-2 text-right font-semibold" title="Node-level pod count distribution">Spread</th>
                       <th className="px-2.5 py-2 text-right font-semibold">Score</th>
                     </tr>
                   </thead>

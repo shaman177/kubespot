@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import {
   CartesianGrid,
   Line,
@@ -8,7 +9,14 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ClusterNode, ForecastCheck, ForecastEvaluationSummary, NodeForecast, NodeMetric } from "../api/client";
+import {
+  ClusterNode,
+  ForecastCheck,
+  ForecastEvaluationSummary,
+  MlModelMeta,
+  NodeForecast,
+  NodeMetric,
+} from "../api/client";
 import { formatAbsoluteTime, formatMb, formatPct } from "../lib/format";
 import { EmptyState, Panel, StatusBadge, TableSkeleton } from "./ui";
 
@@ -29,16 +37,24 @@ export function NodesAndForecast({
   checks,
   models,
   summary,
+  mlMeta,
   forecasts,
   actuals,
+  onRetrain,
+  isRetraining,
+  retrainMessage,
 }: {
   nodes: ClusterNode[];
   isLoading: boolean;
   checks: ForecastCheck[];
   models: ModelMetricsMap;
   summary?: ForecastEvaluationSummary;
+  mlMeta?: MlModelMeta;
   forecasts: (NodeForecast & { id: number; node_name: string })[];
   actuals: (NodeMetric & { id: number; node_name: string })[];
+  onRetrain: () => void;
+  isRetraining: boolean;
+  retrainMessage: string | null;
 }) {
   const [selectedNode, setSelectedNode] = useState<string>("");
   const [metricKey, setMetricKey] = useState<"cpu" | "memory">("cpu");
@@ -46,7 +62,12 @@ export function NodesAndForecast({
   const workerCount = nodes.filter((n) => !n.roles.includes("control-plane")).length;
   const realChecks = summary?.real_checks ?? 0;
   const totalChecks = summary?.total_checks ?? checks.length;
+  const totalForecasts = summary?.total_forecasts ?? forecasts.length;
+  const displayedSamples = summary?.displayed_samples ?? checks.length;
   const isSyntheticOnly = totalChecks > 0 && realChecks === 0;
+
+  const activeModel = mlMeta?.selection?.active_model || "xgboost";
+  const trainingSource = mlMeta?.source || mlMeta?.dataset || "synthetic";
 
   const xgbEntry = useMemo(() => {
     if (models.xgboost) return { name: "xgboost", ...models.xgboost };
@@ -55,6 +76,24 @@ export function NodesAndForecast({
     return found ? { name: found[0], ...found[1] } : null;
   }, [models]);
   const baselineEntry = models.baseline || null;
+
+  // Current Kubernetes allocation % reference for selected node or cluster worker average
+  const currentRequestedPct = useMemo(() => {
+    const scope = selectedNode
+      ? nodes.filter((n) => n.name === selectedNode)
+      : nodes.filter((n) => !n.roles.includes("control-plane"));
+    const pool = scope.length > 0 ? scope : nodes;
+    if (pool.length === 0) return null;
+    const vals = pool
+      .map((n) =>
+        metricKey === "cpu"
+          ? n.allocation?.cpu_requested_pct
+          : n.allocation?.memory_requested_pct
+      )
+      .filter((v): v is number => v !== undefined && v !== null);
+    if (vals.length === 0) return null;
+    return Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
+  }, [nodes, selectedNode, metricKey]);
 
   const chartData = useMemo(() => {
     const filteredChecks = checks
@@ -73,10 +112,10 @@ export function NodesAndForecast({
             predicted:
               metricKey === "cpu" ? c.predicted_cpu_pct : c.predicted_memory_pct,
             actual: metricKey === "cpu" ? c.actual_cpu_pct : c.actual_memory_pct,
+            requested: currentRequestedPct,
             source: c.source,
           }));
       }
-      // Group across nodes by timestamp (second resolution) so "All nodes" plots clean cluster averages
       const buckets = new Map<
         string,
         { fullTime: string; pred: number[]; act: number[]; source: string }
@@ -110,6 +149,7 @@ export function NodesAndForecast({
             b.act.length > 0
               ? Number((b.act.reduce((s, v) => s + v, 0) / b.act.length).toFixed(2))
               : null,
+          requested: currentRequestedPct,
           source: b.source,
         }));
     }
@@ -132,10 +172,11 @@ export function NodesAndForecast({
             metricKey === "cpu"
               ? (match?.cpu_pct ?? null)
               : (match?.memory_pct ?? null),
+          requested: currentRequestedPct,
           source: f.source,
         };
       });
-  }, [checks, forecasts, actuals, selectedNode, metricKey]);
+  }, [checks, forecasts, actuals, selectedNode, metricKey, currentRequestedPct]);
 
   const formatMetricStat = (val: number | null | undefined) =>
     val === null || val === undefined ? "—" : `${val.toFixed(2)}%`;
@@ -144,7 +185,7 @@ export function NodesAndForecast({
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <Panel
         title="Cluster nodes"
-        subtitle={`${nodes.length} nodes (${workerCount} workers) · current metrics vs 5m forecast`}
+        subtitle={`${nodes.length} nodes (${workerCount} workers) · K8s requests vs actual Prometheus telemetry vs 5m forecast`}
         className="lg:col-span-6"
       >
         {isLoading ? (
@@ -153,14 +194,20 @@ export function NodesAndForecast({
           <EmptyState message="No cluster nodes synced yet. Check Kubernetes connectivity and controller logs." />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-[13px]">
-              <thead className="border-b border-border text-[12px] text-text-3">
+            <table className="w-full border-collapse text-left text-[12px]">
+              <thead className="border-b border-border text-[11px] text-text-3">
                 <tr>
-                  <th className="py-2 pr-2 font-semibold">Node</th>
-                  <th className="py-2 pr-2 font-semibold">Status</th>
-                  <th className="py-2 pr-2 text-right font-semibold whitespace-nowrap">CPU now / 5m</th>
-                  <th className="py-2 pr-2 text-right font-semibold whitespace-nowrap">Mem now / 5m</th>
-                  <th className="py-2 pr-2 text-right font-semibold whitespace-nowrap">Avail Mi</th>
+                  <th className="py-2 pr-1.5 font-semibold">Node</th>
+                  <th className="py-2 pr-1.5 font-semibold">Status</th>
+                  <th className="py-2 pr-1.5 text-right font-semibold whitespace-nowrap">
+                    CPU req / free
+                  </th>
+                  <th className="py-2 pr-1.5 text-right font-semibold whitespace-nowrap">
+                    CPU act / 5m
+                  </th>
+                  <th className="py-2 pr-1.5 text-right font-semibold whitespace-nowrap">
+                    Mem act / 5m
+                  </th>
                   <th className="py-2 text-right font-semibold">Pods</th>
                 </tr>
               </thead>
@@ -168,20 +215,21 @@ export function NodesAndForecast({
                 {nodes.map((n) => {
                   const src = n.metrics?.source || n.forecast?.source || "real";
                   const isControlPlane = n.roles.includes("control-plane");
+                  const alloc = n.allocation;
                   return (
-                    <tr key={n.name} className="h-10 hover:bg-surface-2">
-                      <td className="max-w-[165px] py-1.5 pr-2">
+                    <tr key={n.name} className="h-11 hover:bg-surface-2">
+                      <td className="max-w-[125px] py-1.5 pr-1.5">
                         <div
-                          className="font-mono-id truncate font-semibold text-text"
-                          title={`${n.name} (${n.roles || "worker"}, ${n.internal_ip || "no IP"})`}
+                          className="font-mono-id truncate text-[12px] font-semibold text-text"
+                          title={`${n.name} (${n.cpu_allocatable_cores} cores, ${formatMb(n.memory_allocatable_mb)}, ${n.internal_ip || "no IP"})`}
                         >
                           {n.name}
                         </div>
-                        <div className="text-[11px] text-text-3">
-                          {isControlPlane ? "control-plane" : "worker"}
+                        <div className="font-mono-id text-[11px] text-text-3 tabular-nums">
+                          {isControlPlane ? "control-plane" : "worker"} · {n.cpu_allocatable_cores.toFixed(1)}c
                         </div>
                       </td>
-                      <td className="py-1.5 pr-2 whitespace-nowrap">
+                      <td className="py-1.5 pr-1.5 whitespace-nowrap">
                         <div className="flex items-center gap-1">
                           <StatusBadge
                             label={n.ready ? "Ready" : n.status}
@@ -193,31 +241,46 @@ export function NodesAndForecast({
                           {src !== "prometheus" && src !== "real" && (
                             <StatusBadge
                               label={src}
-                              tooltip={
-                                src === "synthetic"
-                                  ? "Synthetic bootstrap telemetry"
-                                  : `Fallback telemetry source: ${src}`
-                              }
+                              tooltip={`Telemetry source: ${src}`}
                             />
                           )}
                         </div>
                       </td>
-                      <td className="font-mono-id py-1.5 pr-2 text-right whitespace-nowrap tabular-nums">
+                      <td
+                        className="font-mono-id py-1.5 pr-1.5 text-right whitespace-nowrap tabular-nums"
+                        title={
+                          alloc
+                            ? `Requested ${alloc.cpu_requested_cores.toFixed(2)}/${n.cpu_allocatable_cores.toFixed(2)} cores (${alloc.cpu_requested_pct.toFixed(1)}%), unallocated ${alloc.cpu_unallocated_cores.toFixed(2)} cores`
+                            : "Allocation unavailable"
+                        }
+                      >
+                        <div className="text-text">
+                          {alloc ? `${alloc.cpu_requested_pct.toFixed(0)}%` : "—"}
+                        </div>
+                        <div className="text-[11px] text-text-3">
+                          {alloc ? `${alloc.cpu_unallocated_cores.toFixed(1)}c free` : "—"}
+                        </div>
+                      </td>
+                      <td className="font-mono-id py-1.5 pr-1.5 text-right whitespace-nowrap tabular-nums">
                         <span className="text-text">{formatPct(n.metrics?.cpu_pct)}</span>
                         <span className="mx-1 text-text-3">/</span>
                         <span className="text-accent">
                           {formatPct(n.forecast?.predicted_cpu_pct)}
                         </span>
                       </td>
-                      <td className="font-mono-id py-1.5 pr-2 text-right whitespace-nowrap tabular-nums">
+                      <td
+                        className="font-mono-id py-1.5 pr-1.5 text-right whitespace-nowrap tabular-nums"
+                        title={
+                          alloc
+                            ? `Mem requested: ${Math.round(alloc.memory_requested_mb)} Mi (${alloc.memory_requested_pct.toFixed(1)}%), avail: ${formatMb(n.metrics?.ram_avail_mb)}`
+                            : undefined
+                        }
+                      >
                         <span className="text-text">{formatPct(n.metrics?.memory_pct)}</span>
                         <span className="mx-1 text-text-3">/</span>
                         <span className="text-accent">
                           {formatPct(n.forecast?.predicted_memory_pct)}
                         </span>
-                      </td>
-                      <td className="font-mono-id py-1.5 pr-2 text-right whitespace-nowrap tabular-nums text-text-2">
-                        {formatMb(n.metrics?.ram_avail_mb)}
                       </td>
                       <td className="font-mono-id py-1.5 text-right tabular-nums text-text">
                         {n.pod_count}
@@ -233,25 +296,36 @@ export function NodesAndForecast({
 
       <Panel
         title={`Predicted vs actual ${metricKey === "cpu" ? "CPU" : "memory"} (%)`}
-        subtitle="Solid dark = measured actual · Dashed blue = 5m predicted"
+        subtitle="Solid dark = Prometheus actual % · Dashed blue = 5m predicted % · Dotted amber = current K8s requested %"
         action={
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge
-              label={`checks ${realChecks > 0 ? realChecks : totalChecks}`}
+              label={`checks ${totalChecks}`}
               tone={isSyntheticOnly ? "warn" : totalChecks > 0 ? "ok" : "unknown"}
+              tooltip={`DB evaluations: ${totalChecks} total (${realChecks} real), ${totalForecasts} forecasts, showing latest ${displayedSamples} chart samples`}
+            />
+            <StatusBadge
+              label={`${activeModel} (${trainingSource})`}
+              tone={activeModel === "fallback" || trainingSource === "synthetic" ? "warn" : "ok"}
               tooltip={
-                isSyntheticOnly
-                  ? "Synthetic bootstrap checks only; waiting for live evaluation windows."
-                  : `${realChecks} real predicted-vs-actual checks (${totalChecks} total)`
+                mlMeta?.selection?.selection_reason ||
+                `Active model: ${activeModel}, training data: ${trainingSource}, version: ${mlMeta?.model_version || "unknown"}`
               }
             />
-            {isSyntheticOnly && (
-              <StatusBadge
-                label="synthetic"
-                tone="warn"
-                tooltip="Only synthetic bootstrap checks recorded so far."
+            <button
+              type="button"
+              onClick={onRetrain}
+              disabled={isRetraining}
+              title="Retrain XGBoost on chronologically aligned real PostgreSQL telemetry"
+              className="inline-flex h-7 items-center gap-1 rounded-sm border border-border-strong bg-surface px-2 text-[12px] text-text hover:bg-surface-2 disabled:opacity-50"
+            >
+              <RefreshCw
+                size={12}
+                strokeWidth={1.5}
+                className={isRetraining ? "animate-spin" : ""}
               />
-            )}
+              <span>{isRetraining ? "Retraining..." : "Retrain real"}</span>
+            </button>
             <select
               aria-label="Filter chart by node"
               value={selectedNode}
@@ -296,7 +370,7 @@ export function NodesAndForecast({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border bg-surface-2 px-3 py-1.5 text-[12px] text-text-2">
           <div className="font-mono-id tabular-nums">
             <span className="font-semibold text-text">
-              {xgbEntry?.name || "XGBoost"}:
+              {xgbEntry?.name || "xgboost"}:
             </span>{" "}
             MAE{" "}
             {formatMetricStat(
@@ -308,7 +382,7 @@ export function NodesAndForecast({
             )}
           </div>
           <div className="font-mono-id tabular-nums">
-            <span className="font-semibold text-text">Baseline:</span> MAE{" "}
+            <span className="font-semibold text-text">baseline:</span> MAE{" "}
             {formatMetricStat(
               metricKey === "cpu" ? baselineEntry?.cpu_mae : baselineEntry?.memory_mae
             )}{" "}
@@ -318,6 +392,12 @@ export function NodesAndForecast({
             )}
           </div>
         </div>
+
+        {retrainMessage && (
+          <div className="mb-2 rounded-sm border border-border bg-surface-2 px-2.5 py-1.5 text-[12px] text-text-2">
+            {retrainMessage}
+          </div>
+        )}
 
         {chartData.length === 0 ? (
           <EmptyState message="No forecast evaluation points yet. Monitoring generates a 5-minute forecast check every 60 seconds." />
@@ -352,7 +432,11 @@ export function NodesAndForecast({
                   }}
                   formatter={(value: number | string, name: string) => [
                     typeof value === "number" ? `${value.toFixed(1)}%` : String(value),
-                    name === "predicted" ? "Predicted (5m)" : "Actual",
+                    name === "predicted"
+                      ? "Predicted 5m"
+                      : name === "requested"
+                        ? "K8s requested (current)"
+                        : "Actual OS (Prometheus)",
                   ]}
                 />
                 <Line
@@ -370,6 +454,16 @@ export function NodesAndForecast({
                   stroke="var(--accent)"
                   strokeWidth={2}
                   strokeDasharray="4 4"
+                  dot={false}
+                  isAnimationActive={false}
+                  connectNulls
+                />
+                <Line
+                  type="monotone"
+                  dataKey="requested"
+                  stroke="var(--warn)"
+                  strokeWidth={1.5}
+                  strokeDasharray="2 3"
                   dot={false}
                   isAnimationActive={false}
                   connectNulls

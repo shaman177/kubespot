@@ -11,6 +11,7 @@ from sqlalchemy import desc, func, select
 
 from backend.app import db as backend_db
 from backend.app.models import MetricSample, Node, Workload
+from backend.app.terminal import terminal_buffer
 from kubespot_common.config import settings
 from kubespot_common.http import request_json
 from services.monitoring.collector import ClusterCollector
@@ -108,10 +109,27 @@ class MonitoringForecastJob:
                     "history_count": history_count,
                     "record": True,
                 }
-                ok, code, _body = self.http_request("POST", ml_url, json_body=payload, timeout=4.0, retries=0)
+                ok, code, body = self.http_request("POST", ml_url, json_body=payload, timeout=4.0, retries=0)
                 if ok:
                     sent += 1
                     self.forecasts_triggered += 1
+                    if isinstance(body, dict):
+                        terminal_buffer.append(
+                            {
+                                "category": "FORECAST",
+                                "source": "monitoring",
+                                "workload": "-",
+                                "node": node.name,
+                                "operation": "POST /predict (record=true)",
+                                "outcome": str(body.get("model", "ml")),
+                                "correlation_id": "-",
+                                "message": (
+                                    f"5m forecast cpu={body.get('predicted_cpu_5m')}% "
+                                    f"mem={body.get('predicted_memory_5m')}% "
+                                    f"(actual cpu={cpu_now:.1f}%, model={body.get('model')}, src={body.get('source')})"
+                                ),
+                            }
+                        )
                 else:
                     LOG.debug("Forecast call for %s failed (%s)", node.name, code)
 

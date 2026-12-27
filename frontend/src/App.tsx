@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, DecisionRecord } from "./api/client";
+import { api, DecisionRecord, TerminalEvent } from "./api/client";
 import { ComparisonStrip, PolicyAssistantPanel } from "./components/AssistantAndComparison";
 import { AuditTail } from "./components/AuditTail";
 import { DecisionDrawer } from "./components/DecisionDrawer";
 import { DecisionsAndReclaim } from "./components/DecisionsAndReclaim";
 import { DemoStrip } from "./components/DemoStrip";
 import { NodesAndForecast } from "./components/NodesAndForecast";
+import { SchedulerTerminal } from "./components/SchedulerTerminal";
 import { TopBar } from "./components/TopBar";
 import { ErrorBanner } from "./components/ui";
 import { useEventStream } from "./hooks/useEventStream";
@@ -20,14 +21,35 @@ const queryClient = new QueryClient({
   },
 });
 
+const MAX_TERMINAL_EVENTS = 250;
+
+function mergeTerminalEvents(existing: TerminalEvent[], incoming: TerminalEvent[]): TerminalEvent[] {
+  const seen = new Set(existing.map((e) => e.event_id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (item.event_id && !seen.has(item.event_id)) {
+      seen.add(item.event_id);
+      merged.push(item);
+    }
+  }
+  return merged.slice(-MAX_TERMINAL_EVENTS);
+}
+
 export function KubeSpotConsole() {
   const qc = useQueryClient();
   const [dark, setDark] = useState(false);
+  const [loadMode, setLoadMode] = useState("low");
   const [selectedDecision, setSelectedDecision] = useState<DecisionRecord | null>(null);
   const [auditSearch, setAuditSearch] = useState("");
   const [demoActionError, setDemoActionError] = useState<string | null>(null);
+  const [retrainMessage, setRetrainMessage] = useState<string | null>(null);
+  const [terminalEvents, setTerminalEvents] = useState<TerminalEvent[]>([]);
 
-  const { status: streamStatus, lastEventAt } = useEventStream();
+  const handleTerminalEvent = useCallback((ev: TerminalEvent) => {
+    setTerminalEvents((prev) => mergeTerminalEvents(prev, [ev]));
+  }, []);
+
+  const { status: streamStatus, lastEventAt } = useEventStream(handleTerminalEvent);
 
   const stateQ = useQuery({
     queryKey: ["state"],
@@ -46,6 +68,18 @@ export function KubeSpotConsole() {
     queryFn: () => api.forecasts(),
     refetchInterval: 15000,
   });
+
+  const terminalQ = useQuery({
+    queryKey: ["terminal"],
+    queryFn: () => api.terminal(150),
+    refetchInterval: 8000,
+  });
+
+  useEffect(() => {
+    if (terminalQ.data?.events?.length) {
+      setTerminalEvents((prev) => mergeTerminalEvents(prev, terminalQ.data.events));
+    }
+  }, [terminalQ.data]);
 
   const evalRunsQ = useQuery({
     queryKey: ["evaluation-runs"],
@@ -67,12 +101,13 @@ export function KubeSpotConsole() {
     qc.invalidateQueries({ queryKey: ["state"] });
     qc.invalidateQueries({ queryKey: ["evaluation"] });
     qc.invalidateQueries({ queryKey: ["forecasts"] });
+    qc.invalidateQueries({ queryKey: ["terminal"] });
     qc.invalidateQueries({ queryKey: ["audit"] });
     qc.invalidateQueries({ queryKey: ["evaluation-runs"] });
   };
 
   const runDemoMut = useMutation({
-    mutationFn: () => api.demoRun(false),
+    mutationFn: () => api.demoRun(false, loadMode),
     onMutate: () => setDemoActionError(null),
     onSuccess: () => invalidateAll(),
     onError: (err) => setDemoActionError((err as Error).message),
@@ -86,6 +121,26 @@ export function KubeSpotConsole() {
       invalidateAll();
     },
     onError: (err) => setDemoActionError((err as Error).message),
+  });
+
+  const retrainMut = useMutation({
+    mutationFn: () => api.retrainMl(),
+    onMutate: () => setRetrainMessage(null),
+    onSuccess: (res) => {
+      if (res.status === "trained") {
+        setRetrainMessage(
+          `Retrained on real data (${res.meta?.model_version || "xgboost"}, split=${res.meta?.split_strategy || "chronological"}).`
+        );
+      } else if (res.status === "insufficient_samples") {
+        setRetrainMessage(
+          `Insufficient aligned 5m samples (${res.aligned_samples ?? 0}/${res.required_samples ?? 40}); keeping active model.`
+        );
+      } else {
+        setRetrainMessage(`Retrain status: ${res.status}`);
+      }
+      qc.invalidateQueries({ queryKey: ["evaluation"] });
+    },
+    onError: (err) => setRetrainMessage(`Retrain failed: ${(err as Error).message}`),
   });
 
   const toggleTheme = () => {
@@ -123,6 +178,8 @@ export function KubeSpotConsole() {
 
         <DemoStrip
           demo={state?.demo}
+          loadMode={loadMode}
+          onLoadModeChange={setLoadMode}
           onRun={() => runDemoMut.mutate()}
           onReset={() => resetDemoMut.mutate()}
           isStarting={runDemoMut.isPending}
@@ -136,8 +193,12 @@ export function KubeSpotConsole() {
           checks={evalQ.data?.checks || []}
           models={evalQ.data?.models || {}}
           summary={evalQ.data?.summary || state?.evaluation}
+          mlMeta={evalQ.data?.ml_meta}
           forecasts={forecastsQ.data?.forecasts || []}
           actuals={forecastsQ.data?.actuals || []}
+          onRetrain={() => retrainMut.mutate()}
+          isRetraining={retrainMut.isPending}
+          retrainMessage={retrainMessage}
         />
 
         <DecisionsAndReclaim
@@ -147,6 +208,8 @@ export function KubeSpotConsole() {
           selectedDecisionId={selectedDecision?.decision_id || null}
           onSelectDecision={(d) => setSelectedDecision(d)}
         />
+
+        <SchedulerTerminal events={terminalEvents} streamStatus={streamStatus} />
 
         <PolicyAssistantPanel
           selectedDecisionId={selectedDecision?.decision_id || null}
